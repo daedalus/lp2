@@ -21,8 +21,10 @@ import re
 import tokenize
 
 from lp2.ast.lean4_ast import *
+from lp2.codegen.lean4_codegen import generate_lean
 from lp2.codegen.lean_printer import print_def
 from lp2.parser.lean_parser import LeanParser
+from lp2.parser.python_parser import parse_python
 from lp2.transpiler.lean4_to_python import (
     MARKER,
     _is_implicit_type,
@@ -30,6 +32,7 @@ from lp2.transpiler.lean4_to_python import (
     quantified_in,
 )
 from lp2.transpiler.lean_runtime import ALIAS, UNSUPPORTED, is_runtime_definition
+from lp2.transpiler.python_to_lean4 import py_to_lean
 
 _MARK = f"# {MARKER} "
 _RAW = "# lp2: untranslated Lean:"
@@ -999,10 +1002,6 @@ class _Module:
                 )
 
     def _ordinary(self, stmt: ast.stmt) -> str:
-        from lp2.codegen.lean4_codegen import generate_lean
-        from lp2.parser.python_parser import parse_python
-        from lp2.transpiler.python_to_lean4 import py_to_lean
-
         first = min([stmt.lineno, *(d.lineno for d in _decorators(stmt))])
         source = "\n".join(self.lines[first - 1 : stmt.end_lineno])
         return generate_lean(py_to_lean(parse_python(source))).strip()

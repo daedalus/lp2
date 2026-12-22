@@ -118,6 +118,11 @@ class LeanParser:
             )
         return self._advance()
 
+    def _maybe_any(self, *kinds: str) -> None:
+        """Consume the next token if it is one of *kinds*."""
+        if self._peek().kind in kinds:
+            self._advance()
+
     def _maybe(self, kind: str, value: str | None = None) -> bool:
         t = self._peek()
         if t.kind == kind and (value is None or t.value == value):
@@ -521,7 +526,7 @@ class LeanParser:
                 extends.append(self._parse_expr())
         if self._maybe("COLON"):
             self._parse_expr()  # result sort, e.g. `: Type`
-        self._maybe("WHERE") or self._maybe("COLONEQ")
+        self._maybe_any("WHERE", "COLONEQ")
         # optional constructor name line: `mk ::`
         if self._peek().kind == "ID" and self._peek(1).kind == "DOUBLECOLON":
             self._advance()
@@ -834,9 +839,7 @@ class LeanParser:
                 break
             if kind in BINARY_OPS and PRECEDENCE.get(kind, 0) >= 0:
                 op = BINARY_OPS[kind]
-                prec = PRECEDENCE[kind]
                 self._advance()
-                rhs_prec = prec if op in ("→", "::") else prec + 1
                 rhs = self._parse_expr_until(stop_kinds)
                 if op == "→":
                     lhs = LeanTypeArrow(from_type=lhs, to_type=rhs)
@@ -997,7 +1000,7 @@ class LeanParser:
             else:
                 break
         if not self._maybe("COMMA"):
-            self._maybe("DOT") or self._maybe("ARROW") or self._maybe("RARROW")
+            self._maybe_any("DOT", "ARROW", "RARROW")
         return params, bounds
 
     def _pnum(self) -> LeanExpr:
@@ -1282,9 +1285,7 @@ class LeanParser:
             for p in params:
                 if p.type is None:
                     p.type = typ
-        self._expect("ARROW") if self._peek().kind == "ARROW" else self._expect(
-            "RARROW"
-        )
+        self._expect("ARROW" if self._peek().kind == "ARROW" else "RARROW")
         body = self._parse_expr()
         return LeanLambda(params=params, body=body)
 
@@ -1399,7 +1400,7 @@ class LeanParser:
             raise SyntaxError(
                 f"Expected := in let at line {self._peek().line}, col {self._peek().col}"
             )
-        self._maybe("SEMI") or self._maybe("IN")
+        self._maybe_any("SEMI", "IN")
         body = self._parse_expr()
         return LeanLet(
             name=name,
@@ -1419,14 +1420,14 @@ class LeanParser:
             name = self._advance().value
             self._expect("COLON")
         typ = self._parse_expr()
-        self._maybe("COLONEQ") or self._maybe("EQ") or self._maybe("ARROW")
+        self._maybe_any("COLONEQ", "EQ", "ARROW")
         if self._peek().kind == "BY":
             self._advance()
             value = LeanBy(tactic=self._parse_tactic())
         else:
             value = self._parse_expr()
         if self._peek().kind in ("IN", "SEMI"):
-            self._advance() if self._peek().kind == "SEMI" else self._advance()
+            self._advance()
         body = self._parse_expr()
         return LeanHave(name=name, type=typ, value=value, body=body)
 
@@ -1447,7 +1448,7 @@ class LeanParser:
         ):
             if self._peek().kind == "ID" or self._peek().kind in ("EQ", "LT", "GT"):
                 rel = self._parse_expr()
-                self._maybe("COLON") or None
+                self._maybe("COLON")
                 val = self._parse_expr()
                 steps.append(LeanCalcStep(relation=rel, value=val))
             else:
@@ -1481,7 +1482,7 @@ class LeanParser:
                 "LARROW",
             ):
                 pat = self._parse_pattern()
-                arrow = self._advance()
+                self._advance()
                 val = self._parse_expr()
                 stmts.append(LeanDoBind(pattern=pat, value=val))
             elif self._peek().kind == "WILD" and self.tokens[self.pos + 1].kind in (

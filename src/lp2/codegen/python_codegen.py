@@ -476,9 +476,7 @@ def _gen_expr_Dict(node: PyDict, indent: int = 0) -> str:
 
 
 def _gen_expr_Lambda(node: PyLambda, indent: int = 0) -> str:
-    args = []
-    for arg_name, annotation in node.args:
-        args.append(arg_name)
+    args = [arg_name for arg_name, _ in node.args]
     result = f"lambda {', '.join(args)}: {_gen_expr(node.body)}"
     return f"({result})"
 

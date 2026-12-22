@@ -439,9 +439,9 @@ def _gen_expr_Do(node: LeanExpr, parent_prec: int = 0) -> str:
     last_str = _gen_expr(node.last) if node.last else ""
     if stmts_str and last_str:
         return f"do\n    {stmts_str};\n    {last_str}"
-    elif stmts_str:
+    if stmts_str:
         return f"do\n    {stmts_str}"
-    elif last_str:
+    if last_str:
         return f"do\n    {last_str}"
     return "do"
 
@@ -512,11 +512,11 @@ def _gen_expr(node: LeanExpr, parent_prec: int = 0) -> str:
 def _gen_do_stmt(node: LeanDoStmt) -> str:
     if isinstance(node, LeanDoLet):
         return f"let {node.name} := {_gen_expr(node.value)}"
-    elif isinstance(node, LeanDoBind):
+    if isinstance(node, LeanDoBind):
         return f"{_gen_pattern(node.pattern)} <- {_gen_expr(node.value)}"
-    elif isinstance(node, LeanDoExpr):
+    if isinstance(node, LeanDoExpr):
         return _gen_expr(node.expr)
-    elif isinstance(node, LeanDoWhile):
+    if isinstance(node, LeanDoWhile):
         body = ";\n    ".join(_gen_do_stmt(s) for s in node.body)
         return f"while {_gen_expr(node.cond)} do\n    {body}"
     return ""
@@ -525,15 +525,15 @@ def _gen_do_stmt(node: LeanDoStmt) -> str:
 def _gen_pattern(node: LeanPattern) -> str:
     if isinstance(node, LeanPatternIdent):
         return node.name
-    elif isinstance(node, LeanPatternWild):
+    if isinstance(node, LeanPatternWild):
         return "_"
-    elif isinstance(node, LeanPatternNum):
+    if isinstance(node, LeanPatternNum):
         return str(node.value)
-    elif isinstance(node, LeanPatternOr):
+    if isinstance(node, LeanPatternOr):
         return " | ".join(_gen_pattern(p) for p in node.patterns)
-    elif isinstance(node, (LeanPatternCtor, LeanPatternLit)):
+    if isinstance(node, (LeanPatternCtor, LeanPatternLit)):
         return print_pattern(node)
-    elif isinstance(node, LeanPatternStruct):
+    if isinstance(node, LeanPatternStruct):
         fields = ", ".join(f"{n} := {_gen_pattern(p)}" for n, p in node.fields)
         return f"{node.name} {{ {fields} }}"
     raise ValueError(f"Unknown pattern: {type(node).__name__}")
