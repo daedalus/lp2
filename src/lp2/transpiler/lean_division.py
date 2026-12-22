@@ -157,6 +157,8 @@ class _DivisionResolver:
         elif isinstance(pat, LeanPatternCtor):
             if pat.name == "List.cons" and len(pat.patterns) == 2:
                 subtypes = [_elem_type(typ), typ]
+            elif pat.name == "Prod.mk" and isinstance(typ, LeanTupleLit):
+                subtypes = list(typ.elts)
             elif pat.name in ("some", "Option.some"):
                 subtypes = [_elem_type(typ)]
             elif pat.name == "Nat.succ":
@@ -176,6 +178,9 @@ class _DivisionResolver:
             return _FLOAT
         if isinstance(node, LeanTypeSpec):
             return node.type
+        if isinstance(node, LeanTupleLit):
+            # A tuple of types: the columns of a match on several values
+            return LeanTupleLit([self.infer(e, env) for e in node.elts])
         if isinstance(node, LeanUnaryOp):
             return self.infer(node.operand, env)
         if isinstance(node, LeanBinOp):

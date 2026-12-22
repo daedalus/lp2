@@ -1,11 +1,18 @@
 import dataclasses
 import keyword
+import unicodedata
 from collections.abc import Callable
 from typing import Any
 
 from lp2.ast.lean4_ast import *
 from lp2.ast.python_ast import *
 from lp2.transpiler.lean_division import resolve_division
+from lp2.transpiler.lean_runtime import (
+    ALIAS,
+    UNSUPPORTED,
+    is_library_method,
+    runtime_prelude,
+)
 
 
 class _Ctx:
@@ -17,15 +24,40 @@ class _Ctx:
         self.structs: dict[str, set[str]] = {}  # structure name -> field names
         self.locals: set[str] = set()  # names bound in the current def
         self.local_types: dict[str, str] = {}  # param name -> head type name
+        self.local_arity: dict[str, int] = {}  # function param -> argument count
+        self.theorems: set[str] = set()
+        self.predicates: set[str] = set()  # defs whose result is a `Prop`
+        self.qualified: dict[str, str] = {}  # `Ns.f` -> `f`, as emitted
+        self.needs_implicit: set[str] = set()  # defs computing with a `{n : Nat}`
+        self.ctors: set[str] = set()  # constructors of inductive types
+        # def name -> `variable`s added to it, which its own recursive calls omit
+        self.section_args: dict[str, list[str]] = {}
+        self.current_def = ""
+        self.fresh = 0
 
 
 _CTX = _Ctx()
 
 
+def _fresh(prefix: str) -> str:
+    _CTX.fresh += 1
+    return f"_{prefix}{_CTX.fresh}"
+
+
+def _unsupported(what: str) -> PyExpr:
+    """An expression that raises when evaluated, instead of a wrong value."""
+    return PyCall(func=PyName(UNSUPPORTED), args=[PyConstant(what)], kwargs=[])
+
+
+def _identifier_char(c: str) -> str:
+    if c.isascii():
+        return {"?": "_opt", "!": "_bang"}.get(c, c if c.isalnum() else "_")
+    plain = unicodedata.normalize("NFKC", c)  # subscripts: `x₁` is `x1`
+    return plain if f"_{plain}".isidentifier() else "_"
+
+
 def _sanitize_identifier(name: str) -> str:
-    result = "".join(
-        c if c.isascii() and (c.isalnum() or c == "_") else "_" for c in name
-    )
+    result = "".join(_identifier_char(c) for c in name)
     if (
         not result
         or not result.isidentifier()
@@ -62,6 +94,7 @@ _LEAN_TYPE_TO_PY = {
     "Rat": PyName("float"),
     "Real": PyName("float"),
     "Bool": PyName("bool"),
+    "Prop": PyName("bool"),
     "String": PyName("str"),
     "Char": PyName("str"),
     "Unit": PyName("None"),
@@ -88,15 +121,73 @@ def _cmd_to_stmts(node: LeanCommand) -> list[PyStmt]:
     return [stmt] if stmt is not None else []
 
 
-def _collect_module_names(cmds: list[LeanCommand]) -> None:
+def _collect_module_names(cmds: list[LeanCommand], namespace: str = "") -> None:
     for c in cmds:
-        if isinstance(c, (LeanSection, LeanNamespace)):
-            _collect_module_names(c.commands)
+        if isinstance(c, LeanNamespace):
+            _collect_module_names(c.commands, f"{namespace}{c.name}.")
+        elif isinstance(c, LeanSection):
+            _collect_module_names(c.commands, namespace)
         elif isinstance(c, LeanDef):
             _CTX.defs.add(c.name)
+            _CTX.qualified[namespace + c.name] = c.name
+            if any(_is_implicit_value(p) for p in c.params):
+                _CTX.needs_implicit.add(c.name)
             _CTX.explicit[c.name] = [p.name for p in c.params if p.explicit]
+            if c.return_type == LeanIdent("Prop"):
+                _CTX.predicates.add(c.name)
+            if c.is_theorem or c.is_lemma:
+                _CTX.theorems.add(c.name)
+        elif isinstance(c, LeanInductive):
+            _CTX.ctors |= {ctor.name for ctor in c.constructors}
         elif isinstance(c, (LeanStructure, LeanClass)):
             _CTX.structs[c.name] = {f.name for f in c.fields}
+
+
+def _free_names(node: object) -> set[str]:
+    """Every identifier that occurs in a Lean AST."""
+    if isinstance(node, LeanIdent):
+        return {node.name}
+    if isinstance(node, (list, tuple)):
+        return set().union(*(_free_names(x) for x in node))
+    if isinstance(node, LeanNode):
+        return set().union(*(_free_names(v) for v in vars(node).values()))
+    return set()
+
+
+def _used_variables(node: LeanDef, variables: list[LeanParam]) -> list[LeanParam]:
+    """The section variables that Lean adds to a definition, in order."""
+    used = _free_names([node.params, node.return_type])
+    if not (node.is_theorem or node.is_lemma):
+        used |= _free_names(node.value)
+    used -= {p.name for p in node.params}
+    chosen: list[LeanParam] = []
+    for p in reversed(variables):
+        if p.name in used and all(p.name != c.name for c in chosen):
+            chosen.insert(0, p)
+            used |= _free_names(p.type)
+    return chosen
+
+
+def _add_section_variables(
+    cmds: list[LeanCommand], variables: list[LeanParam]
+) -> list[LeanCommand]:
+    """Make each `variable` an ordinary parameter of the definitions using it."""
+    result: list[LeanCommand] = []
+    for c in cmds:
+        if isinstance(c, LeanVariable):
+            variables = variables + c.params
+        elif isinstance(c, LeanSection):
+            inner = _add_section_variables(c.commands, variables + c.params)
+            c = dataclasses.replace(c, commands=inner)
+        elif isinstance(c, LeanNamespace):
+            inner = _add_section_variables(c.commands, variables)
+            c = dataclasses.replace(c, commands=inner)
+        elif isinstance(c, LeanDef):
+            added = _used_variables(c, variables)
+            _CTX.section_args[c.name] = [p.name for p in added if p.explicit]
+            c = dataclasses.replace(c, params=added + c.params)
+        result.append(c)
+    return result
 
 
 def _has_structure(cmds: list[LeanCommand]) -> bool:
@@ -113,11 +204,12 @@ def lean_to_py(node: LeanNode) -> PyNode:
         global _CTX
         _CTX = _Ctx()
         resolve_division(node)
-        _collect_module_names(node.body)
+        commands = _add_section_variables(node.body, [])
+        _collect_module_names(commands)
         body: list[PyStmt] = []
         for imp in node.imports:
             body.append(PyImport(names=[imp]))
-        for cmd in node.body:
+        for cmd in commands:
             body.extend(_cmd_to_stmts(cmd))
         # Prepend typing imports for Any/Optional fallback type annotations
         # Lazy annotations: Lean types such as `Fin n` refer to parameters
@@ -127,7 +219,7 @@ def lean_to_py(node: LeanNode) -> PyNode:
         ]
         if _has_structure(node.body):
             header.append(PyImport(names=["dataclasses.dataclass"]))
-        return PyModule(body=header + body)
+        return PyModule(body=header + runtime_prelude(body) + body)
     raise ValueError(f"Unknown node: {type(node).__name__}")
 
 
@@ -182,7 +274,7 @@ def _binder_names(node: object, out: set[str]) -> None:
         out.add(node.name)
     elif isinstance(node, LeanLet):
         out.add(node.name)
-    elif isinstance(node, (LeanPatternIdent,)):
+    elif isinstance(node, LeanPatternIdent) and _ctor_name(node) is None:
         out.add(node.name)
     elif isinstance(node, LeanSubtype):
         out.add(node.var)
@@ -229,7 +321,35 @@ def _lift_foralls(
     if isinstance(expr, LeanLet) and not expr.is_rec:
         body = _lift_foralls(expr.body, add_param)
         return dataclasses.replace(expr, body=body)
+    if isinstance(expr, LeanTypeArrow) and not isinstance(expr.from_type, LeanTypeSpec):
+        # `p → ∀ x, q x` holds for all x exactly when `∀ x, p → q x` does
+        return dataclasses.replace(expr, to_type=_lift_foralls(expr.to_type, add_param))
     return expr
+
+
+_PROP_OPS = frozenset(
+    {"=", "==", "≠", "!=", "<", ">", "≤", "≥", "∈", "∉", "∧", "∨", "&&", "||", "↔"}
+)
+
+
+def _is_proposition(typ: LeanExpr | None) -> bool:
+    """True for the type of a hypothesis such as ``(h : x < y)``."""
+    if isinstance(typ, LeanBinOp):
+        return typ.op in _PROP_OPS
+    if isinstance(typ, LeanTypeArrow):
+        return _is_proposition(typ.to_type)
+    if isinstance(typ, LeanUnaryOp):
+        return typ.op == "¬"
+    is_quantified = isinstance(typ, (LeanForall, LeanExists))
+    return is_quantified or _head_name(typ) in _CTX.predicates
+
+
+def _arrow_arity(typ: LeanExpr | None) -> int:
+    count = 0
+    while isinstance(typ, LeanTypeArrow):
+        count += 1
+        typ = typ.to_type
+    return count
 
 
 def _fill_struct_name(value: LeanExpr | None, struct_name: str | None) -> None:
@@ -254,6 +374,10 @@ def _is_implicit_type(p: LeanParam) -> bool:
     )
 
 
+def _is_implicit_value(p: LeanParam) -> bool:
+    return not (p.explicit or p.is_inst or _is_implicit_type(p))
+
+
 _type_vars: set[str] = set()  # type parameters of the definition being translated
 
 
@@ -273,6 +397,8 @@ def _translate_def(node: LeanDef, in_class: bool = False) -> PyFunctionDef:
     _CTX.local_types = {
         p.name: h for p in node.params if (h := _head_name(p.type)) is not None
     }
+    _CTX.local_arity = {p.name: _arrow_arity(p.type) for p in node.params}
+    _CTX.current_def = node.name
     _fill_struct_name(node.value, _head_name(node.return_type))
     if isinstance(node.return_type, LeanSubtype):
         node = dataclasses.replace(node, value=_erase_subtype_proof(node.value))
@@ -287,12 +413,15 @@ def _translate_def(node: LeanDef, in_class: bool = False) -> PyFunctionDef:
         py_args_raw.append((p.name, py_ann, py_default))
 
     existing_names = {p.name for p in node.params}
+    hypotheses = [p.type for p in params if p.type and _is_proposition(p.type)]
 
     def add_param(fp: LeanParam) -> None:
-        if fp.name not in existing_names:
+        if fp.name not in existing_names and not (fp.is_inst or _is_implicit_type(fp)):
             py_ann = _lean_type_to_py(fp.type) if fp.type else None
             py_args_raw.append((fp.name, py_ann, None))
             existing_names.add(fp.name)
+            if fp.type and _is_proposition(fp.type):
+                hypotheses.append(fp.type)
 
     if node.is_theorem or node.is_lemma or isinstance(node.value, LeanBy):
         return_type_expr = _lift_foralls(node.return_type, add_param)
@@ -310,6 +439,9 @@ def _translate_def(node: LeanDef, in_class: bool = False) -> PyFunctionDef:
     # Regular defs use the value expression as body.
     if node.is_theorem or node.is_lemma:
         if return_type_expr:
+            # The statement only has to hold where its hypotheses do
+            for hypothesis in reversed(hypotheses):
+                return_type_expr = LeanTypeArrow(hypothesis, return_type_expr)
             body = _expr_to_stmts(return_type_expr)
         else:
             body = [PyPass()]
@@ -319,7 +451,10 @@ def _translate_def(node: LeanDef, in_class: bool = False) -> PyFunctionDef:
         py_return = PyName("bool")
     else:
         py_return = _lean_type_to_py(return_type_expr) if return_type_expr else None
-        body = _expr_to_stmts(node.value) if node.value else [PyPass()]
+        if node.value:
+            body = _expr_to_stmts(node.value)
+        else:
+            body = [PyReturn(value=_unsupported(f"{node.name} has no definition"))]
 
     if (
         py_return == PyName("None")
@@ -431,7 +566,8 @@ def _ensure_return(stmts: list[PyStmt]) -> list[PyStmt]:
 
 
 def _estmts_let(n: LeanLet) -> list[PyStmt]:
-    if n.is_rec and n.params:
+    if n.params:
+        _CTX.local_arity[n.name] = len(n.params)
         inner = _expr_to_stmts(n.body)
         raw_names = [p.name for p in n.params]
         clean_names = _dedup_names(raw_names)
@@ -449,9 +585,6 @@ def _estmts_let(n: LeanLet) -> list[PyStmt]:
     val = _expr_to_py(n.value)
     if n.pattern is not None:
         return [PyAssign(target=_pattern_target(n.pattern), value=val)] + inner
-    if n.params:
-        args = _dedup_names([p.name for p in n.params])
-        val = PyLambda(args=[(a, None) for a in args], body=val)
     return [PyAssign(target=PyName(_sanitize_identifier(n.name)), value=val)] + inner
 
 
@@ -468,6 +601,8 @@ def _pattern_target(node: LeanExpr) -> PyExpr:
 
 def _estmts_have(n: LeanHave) -> list[PyStmt]:
     inner = _expr_to_stmts(n.body)
+    if isinstance(n.value, LeanBy):
+        return inner  # a proof, which the body cannot compute with
     val = _expr_to_py(n.value)
     return [
         PyAssign(target=PyName(_sanitize_identifier(n.name or "_")), value=val)
@@ -481,74 +616,194 @@ def _estmts_if(n: LeanIf) -> list[PyStmt]:
     return [PyIf(test=test, body=then_stmts, orelse=else_stmts)]
 
 
-def _is_structural_pattern(pat: LeanPattern) -> bool:
-    """True for list and tuple patterns, which Python can match directly."""
-    return isinstance(pat, LeanPatternCtor) and pat.name in (
-        "List.nil",
-        "List.cons",
-        "Prod.mk",
-    )
-
-
 def _split_list_pattern(
     pat: LeanPattern,
 ) -> tuple[list[LeanPattern], LeanPattern | None]:
     """Split ``a :: b :: t`` into ``([a, b], t)``; the tail is None if closed."""
     elts = []
-    while isinstance(pat, LeanPatternCtor) and pat.name == "List.cons":
+    while isinstance(pat, LeanPatternCtor) and _ctor_name(pat) == "List.cons":
         head, pat = pat.patterns
         elts.append(head)
-    if isinstance(pat, LeanPatternCtor) and pat.name == "List.nil":
+    if _ctor_name(pat) == "List.nil":
         return elts, None
     return elts, pat
 
 
-def _estmts_match(n: LeanMatch) -> list[PyStmt]:
-    subject = _expr_to_py(n.expr)
-    cases = []
-    guard_counter = 0
-    for arm in n.arms:
-        pat = arm.pattern
-        body = _expr_to_stmts(arm.rhs)
-        if not body:
-            body = [PyPass()]
-        # Bare names in Python match/case are capture variables, not constant
-        # patterns. Use guards for constructors parsed as LeanPatternIdent
-        # or empty-arity LeanPatternCtor (except known Python constants).
-        ctor_name = None
-        if _is_structural_pattern(pat):
-            cases.append(
-                PyMatchCase(pattern=_pattern_to_expr(pat), guard=None, body=body)
-            )
-            continue
-        if isinstance(pat, LeanPatternCtor):
-            ctor_name = _sanitize_identifier(pat.name)
-        elif isinstance(pat, LeanPatternIdent):
-            ctor_name = _sanitize_identifier(pat.name)
-        if ctor_name:
-            if ctor_name == "none":
-                cases.append(PyMatchCase(pattern=PyName("None"), guard=None, body=body))
-            elif ctor_name in ("true", "false"):
-                cases.append(
-                    PyMatchCase(
-                        pattern=PyConstant(value=ctor_name == "true"),
-                        guard=None,
-                        body=body,
-                    )
-                )
-            else:
-                gv = f"_c{guard_counter}"
-                guard_counter += 1
-                gd = PyCompare(
-                    left=PyName(gv), ops=["=="], comparators=[PyName(id=ctor_name)]
-                )
-                cases.append(PyMatchCase(pattern=PyName(gv), guard=gd, body=body))
+_CTOR_CONSTANTS = {"none": None, "true": True, "false": False, "Nat.zero": 0}
+_CTOR_ARITY = {
+    "none": 0,
+    "true": 0,
+    "false": 0,
+    "Nat.zero": 0,
+    "List.nil": 0,
+    "some": 1,
+    "Nat.succ": 1,
+    "List.cons": 2,
+}
+
+
+def _ctor_name(pat: LeanPattern) -> str | None:
+    """Constructor matched by *pat*, or None if it is a variable or literal.
+
+    Library constructors get one spelling: `.some` and `Option.some` are `some`.
+    """
+    if isinstance(pat, LeanPatternIdent):
+        args = 0
+    elif isinstance(pat, LeanPatternCtor):
+        args = len(pat.patterns)
+        if pat.name == "Prod.mk":
+            return pat.name
+    else:
+        return None
+    for name, arity in _CTOR_ARITY.items():
+        short = name.rpartition(".")[2]
+        spellings = (name, f".{short}", f"Option.{short}", f"Bool.{short}")
+        if arity == args and pat.name in spellings:
+            return name
+    is_variable = (
+        isinstance(pat, LeanPatternIdent)
+        and "." not in pat.name
+        and pat.name not in _CTX.ctors
+    )
+    return None if is_variable else pat.name
+
+
+def _split_succ(pat: LeanPattern) -> tuple[int, LeanPattern]:
+    """Split ``n + 2`` into ``(2, n)``."""
+    offset = 0
+    while isinstance(pat, LeanPatternCtor) and _ctor_name(pat) == "Nat.succ":
+        offset += 1
+        pat = pat.patterns[0]
+    return offset, pat
+
+
+def _ctor_value(name: str) -> PyExpr:
+    """The value of a user-defined constructor without arguments."""
+    head, *fields = name.split(".")
+    expr: LeanExpr = LeanIdent(head) if head else LeanHole()
+    for part in fields:
+        expr = LeanProj(expr=expr, field=part)
+    return _expr_to_py(expr) if head else _unsupported(f"constructor {name}")
+
+
+class _CasePattern:
+    """One Lean pattern as a Python ``case`` pattern.
+
+    What Python patterns cannot express becomes a guard (``some x`` must not
+    match None) or an assignment before the body (``n + 1`` binds ``n``).
+    """
+
+    def __init__(self, pat: LeanPattern, used_later: set[str]) -> None:
+        self.guards: list[PyExpr] = []
+        self.binds: list[PyStmt] = []
+        self.captures: list[tuple[str, PyName]] = []
+        self.pattern = self._convert(pat)
+        self.guard = _conjunction(self.guards)
+        if self.guard is not None:
+            self._protect(used_later)
+
+    def _protect(self, used_later: set[str]) -> None:
+        """Python keeps the captures of a case whose guard fails.
+
+        So a name that later arms use is only assigned once the guard holds.
+        """
+        for name, capture in self.captures:
+            if name in used_later:
+                target = PyName(capture.id)
+                capture.id = _fresh("p")  # also renames it in the guard
+                self.binds.append(PyAssign(target=target, value=capture))
+
+    def _convert(self, pat: LeanPattern) -> PyExpr:
+        ctor = _ctor_name(pat)
+        if ctor is not None:
+            return self._convert_ctor(pat, ctor)
+        if isinstance(pat, LeanPatternIdent):
+            capture = PyName(_sanitize_identifier(pat.name))
+            self.captures.append((pat.name, capture))
+            return capture
+        if isinstance(pat, (LeanPatternNum, LeanPatternLit)):
+            return PyConstant(value=pat.value)
+        if isinstance(pat, LeanPatternOr) and pat.patterns:
+            return PyMatchOr(patterns=[self._convert(p) for p in pat.patterns])
+        return PyName("_")
+
+    def _convert_ctor(self, pat: LeanPattern, ctor: str) -> PyExpr:
+        if ctor in _CTOR_CONSTANTS:
+            return PyConstant(_CTOR_CONSTANTS[ctor])
+        args = pat.patterns if isinstance(pat, LeanPatternCtor) else []
+        if ctor == "Prod.mk":
+            return PyTuple(elts=[self._convert(p) for p in args])
+        if ctor in ("List.nil", "List.cons"):
+            return self._convert_list(pat)
+        if ctor == "some":
+            return self._convert_some(args[0])
+        if ctor == "Nat.succ":
+            return self._convert_succ(pat)
+        # A user-defined constructor: bare names in `case` are captures, so
+        # compare in a guard.
+        name = PyName(_fresh("c"))
+        if args:
+            self.guards.append(_unsupported(f"constructor pattern {ctor}"))
         else:
-            pat_expr = _pattern_to_expr(pat)
-            cases.append(PyMatchCase(pattern=pat_expr, guard=None, body=body))
+            self.guards.append(
+                PyCompare(left=name, ops=["=="], comparators=[_ctor_value(ctor)])
+            )
+        return name
+
+    def _convert_list(self, pat: LeanPattern) -> PyExpr:
+        pats, tail = _split_list_pattern(pat)
+        elts = [self._convert(p) for p in pats]
+        if tail is not None:
+            rest = self._convert(tail)
+            if not isinstance(rest, PyName):
+                self.guards.append(_unsupported("pattern on the tail of a list"))
+                rest = PyName("_")
+            elts.append(PyStarred(value=rest))
+        return PyList(elts=elts)
+
+    def _convert_some(self, inner: LeanPattern) -> PyExpr:
+        result = self._convert(inner)
+        if isinstance(result, PyName):
+            if result.id == "_":
+                result = PyName(_fresh("v"))
+            test = PyCompare(result, ["is not"], [PyConstant(None)])
+            self.guards.insert(0, test)
+        return result
+
+    def _convert_succ(self, pat: LeanPattern) -> PyExpr:
+        offset, inner = _split_succ(pat)
+        if isinstance(inner, LeanPatternNum):
+            return PyConstant(inner.value + offset)
+        whole = PyName(_fresh("n"))
+        self.guards.append(PyBinOp(left=whole, op=">=", right=PyConstant(offset)))
+        if isinstance(inner, LeanPatternIdent):
+            target = PyName(_sanitize_identifier(inner.name))
+            value = PyBinOp(left=whole, op="-", right=PyConstant(offset))
+            self.binds.append(PyAssign(target=target, value=value))
+        elif not isinstance(inner, LeanPatternWild):
+            self.guards.append(_unsupported("pattern under a successor"))
+        return whole
+
+
+def _conjunction(tests: list[PyExpr]) -> PyExpr | None:
+    result: PyExpr | None = None
+    for test in tests:
+        result = test if result is None else PyBinOp(left=result, op="and", right=test)
+    return result
+
+
+def _estmts_match(n: LeanMatch) -> list[PyStmt]:
+    cases = []
+    for i, arm in enumerate(n.arms):
+        used_later = _free_names([later.rhs for later in n.arms[i + 1 :]])
+        case = _CasePattern(arm.pattern, used_later)
+        body = [*case.binds, *_expr_to_stmts(arm.rhs)]
+        cases.append(PyMatchCase(pattern=case.pattern, guard=case.guard, body=body))
+        if case.guard is None and isinstance(case.pattern, PyName):
+            break  # Python rejects cases after one that always matches
     if not cases:
-        return [PyPass()]
-    return [PyMatch(subject=subject, cases=cases)]
+        return [PyReturn(value=_unsupported("match without arms"))]
+    return [PyMatch(subject=_expr_to_py(n.expr), cases=cases)]
 
 
 _EXPR_TO_STMTS = {
@@ -616,13 +871,69 @@ def _collect_app_args(node: LeanApp) -> tuple[list[LeanExpr], LeanExpr]:
 
 
 def _expr_py_ident(n: LeanIdent) -> PyExpr:
+    if n.name in _CTX.locals:
+        return PyName(id=_sanitize_identifier(n.name))
+    if _is_module_function(n.name):
+        return _call_definition(n.name, [])
     if n.name == "none":
         return PyConstant(None)
     if n.name == "true":
         return PyConstant(True)
     if n.name == "false":
         return PyConstant(False)
+    if n.name in ("True", "False"):
+        return PyConstant(n.name == "True")
+    if n.name in _IDENTITY:
+        return PyLambda(args=[("x", None)], body=PyName("x"))
     return PyName(id=_sanitize_identifier(n.name))
+
+
+# Functions that return their argument unchanged in Python
+_IDENTITY = frozenset({"some", "id", "decide"})
+
+
+def _is_module_function(name: str) -> bool:
+    return name in _CTX.explicit and name not in _CTX.theorems
+
+
+def _apply(func: PyExpr, args: list[PyExpr], arity: int) -> PyExpr:
+    """Apply a curried Lean function to a Python function of *arity* arguments."""
+    if len(args) < arity:
+        if not args:
+            return func
+        partial = PyAttribute(value=PyName("functools"), attr="partial")
+        return PyCall(func=partial, args=[func, *args], kwargs=[])
+    result = PyCall(func=func, args=args[:arity], kwargs=[])
+    if len(args) > arity:
+        return PyCall(func=result, args=args[arity:], kwargs=[])
+    return result
+
+
+def _call_definition(name: str, args: list[PyExpr]) -> PyExpr:
+    if name == _CTX.current_def:
+        section_args = _CTX.section_args.get(name, [])
+        args = [PyName(_sanitize_identifier(a)) for a in section_args] + args
+    if name in _CTX.needs_implicit:
+        # Lean infers this argument from the types, which are gone here
+        return _unsupported(f"implicit argument of {name}")
+    func = PyName(_sanitize_identifier(name))
+    return _apply(func, args, len(_CTX.explicit[name]))
+
+
+def _call_ident(name: str, args: list[PyExpr]) -> PyExpr:
+    if name in _CTX.locals:
+        arity = _CTX.local_arity.get(name, 0) or len(args)
+        return _apply(PyName(_sanitize_identifier(name)), args, arity)
+    if _is_module_function(name):
+        return _call_definition(name, args)
+    if name in _IDENTITY:
+        value, *rest = args
+        return PyCall(func=value, args=rest, kwargs=[]) if rest else value
+    if name == "not" and len(args) == 1:
+        return PyUnaryOp(op="not", operand=args[0])
+    if name == "toString":
+        return PyCall(func=_builtin("str"), args=args, kwargs=[])
+    return PyCall(func=_expr_to_py(LeanIdent(name)), args=args, kwargs=[])
 
 
 def _expr_py_app(n: LeanApp) -> PyExpr:
@@ -645,11 +956,16 @@ def _expr_py_app(n: LeanApp) -> PyExpr:
     args, func = _collect_app_args(n)
     py_args = [_expr_to_py(a) for a in args]
     if isinstance(func, LeanProj):
+        definition = _definition(func)
+        if definition is not None:
+            return _call_definition(definition, py_args)
         target = _proj_target(func)
         if target[0] == "method":
             # generalized field notation: `e.f a b` is `T.f e a b`
             return _method_call(target, py_args)
         return PyCall(func=target[1], args=py_args, kwargs=[])
+    if isinstance(func, LeanIdent):
+        return _call_ident(func.name, py_args)
     return PyCall(func=_expr_to_py(func), args=py_args, kwargs=[])
 
 
@@ -661,6 +977,16 @@ def _dotted_path(n: LeanExpr) -> list[str] | None:
         base = _dotted_path(n.expr)
         return None if base is None else base + [n.field]
     return None
+
+
+def _definition(n: LeanExpr) -> str | None:
+    """The module function that a dotted name such as `Ns.f` refers to."""
+    path = _dotted_path(n)
+    if path is None:
+        return None
+    dotted = ".".join(path)
+    name = dotted if dotted in _CTX.defs else _CTX.qualified.get(dotted, dotted)
+    return name if _is_module_function(name) else None
 
 
 # ("value", expr) or ("method", func, receiver[, module def name])
@@ -699,8 +1025,12 @@ def _proj_target(n: LeanProj) -> _ProjTarget:
         return ("value", _expr_to_py(n.expr), None)
     if n.field == "property" and not _is_struct_field(n):
         return ("value", PyConstant(True), None)
+    definition = _definition(n)
+    if definition is not None:
+        return ("value", _call_definition(definition, []), None)
     path = _dotted_path(n)
-    if path is not None and path[0][:1].isupper():
+    is_constant = _definition(n.expr) is not None  # `K.length` with `def K`
+    if path is not None and path[0][:1].isupper() and not is_constant:
         dotted = ".".join(path)
         if dotted in _CTX.defs:
             return ("value", PyName(_sanitize_identifier(dotted)), None)
@@ -717,7 +1047,24 @@ def _proj_target(n: LeanProj) -> _ProjTarget:
         if ty is not None and f"{ty}.{n.field}" in _CTX.defs:
             fn = PyName(_sanitize_identifier(f"{ty}.{n.field}"))
             return ("method", fn, receiver, f"{ty}.{n.field}")
-    return ("method", PyName(_sanitize_identifier(n.field)), receiver)
+    return ("method", _library_method(n), receiver)
+
+
+_LIBRARY_TYPES = frozenset({"List", "Array", "Option", "Prod", "Nat", "Int", "String"})
+_OPTION_METHODS = frozenset({"getD", "isSome", "isNone", "get_bang"})
+
+
+def _library_method(n: LeanProj) -> PyExpr:
+    """The function for a method of a library type, or of an unknown one."""
+    name = _sanitize_identifier(n.field)
+    if not is_library_method(name):
+        return PyName(name)
+    typ = _CTX.local_types.get(n.expr.name) if isinstance(n.expr, LeanIdent) else None
+    if typ == "Option" and name not in _OPTION_METHODS:
+        return _unsupported(f"Option.{n.field}")  # `map` is the one of lists
+    if name in _CTX.locals or (name in _CTX.defs and typ in _LIBRARY_TYPES):
+        return PyName(ALIAS + name)
+    return PyName(name)
 
 
 def _is_struct_field(n: LeanProj) -> bool:
@@ -748,8 +1095,57 @@ def _quant_lambda(params: list[LeanParam], body: LeanExpr) -> PyLambda:
     return PyLambda(args=[(a, None) for a in names], body=_expr_to_py(body))
 
 
+def _bound_condition(node: LeanForall | LeanExists) -> LeanExpr | None:
+    """`c` in `∀ x, c → p` and in `∃ x, c ∧ p`."""
+    body = node.body
+    if isinstance(node, LeanForall):
+        return body.from_type if isinstance(body, LeanTypeArrow) else None
+    while isinstance(body, LeanBinOp) and _OP_MAP.get(body.op) == "and":
+        body = body.left
+    return body
+
+
+def _finite_domain(node: LeanForall | LeanExists) -> PyExpr | None:
+    """The values to try for `x ∈ s`, or for `x < n` and `x ≤ n` on `Nat`."""
+    cond = _bound_condition(node)
+    if len(node.params) != 1 or not isinstance(cond, LeanBinOp):
+        return None
+    var = node.params[0]
+    if cond.left != LeanIdent(var.name) or var.name in _free_names(cond.right):
+        return None
+    op = _OP_MAP.get(cond.op)
+    limit = _expr_to_py(cond.right)
+    if op == "in":
+        return limit
+    typ = _head_name(var.type)
+    if typ is None and isinstance(cond.right, LeanIdent):
+        typ = _CTX.local_types.get(cond.right.name)
+    if op not in ("<", "<=") or typ not in ("Nat", "ℕ"):
+        return None
+    if op == "<=":
+        limit = PyBinOp(left=limit, op="+", right=PyConstant(1))
+    return PyCall(func=_builtin("range"), args=[limit], kwargs=[])
+
+
+def _quantifier(func: str, node: LeanForall | LeanExists) -> PyExpr:
+    args: list[PyExpr] = [_quant_lambda(node.params, node.body)]
+    domain = _finite_domain(node)
+    if domain is not None:
+        args.append(domain)
+    return PyCall(func=PyName(func), args=args, kwargs=[])
+
+
+def _builtin(name: str) -> PyExpr:
+    """A Python builtin, qualified if the Lean source uses its name."""
+    if name in _CTX.locals or name in _CTX.defs:
+        return PyAttribute(value=PyName("builtins"), attr=name)
+    return PyName(name)
+
+
 def _expr_py_let(n: LeanLet) -> PyExpr:
     """A `let` in expression position: `(lambda x: body)(value)`."""
+    if n.is_rec:
+        return _unsupported("let rec inside an expression")
     value = _expr_to_py(n.value)
     if n.pattern is not None:
         names = _dedup_names(_pattern_idents(n.pattern) or ["_"])
@@ -798,6 +1194,11 @@ _OP_MAP = {
     "::": "::",
     "|>": "|>",
     "^": "**",
+    "^^^": "^",
+    "&&&": "&",
+    "|||": "|",
+    "<<<": "<<",
+    ">>>": ">>",
     "++": "+",
     "∈": "in",
     "∉": "not_in",
@@ -903,12 +1304,14 @@ _PY_BINOPS = frozenset(
 
 
 def _expr_py_binop(n: LeanBinOp) -> PyExpr:
+    if n.op == "|>":
+        return _expr_to_py(LeanApp(func=n.right, arg=n.left))
+    if n.op == "<|":
+        return _expr_to_py(LeanApp(func=n.left, arg=n.right))
     left = _expr_to_py(n.left)
     right = _expr_to_py(n.right)
     if n.op == ">>=":
         return PyCall(func=PyName("bind"), args=[left, right], kwargs=[])
-    if n.op == "|>":
-        return PyCall(func=right, args=[left], kwargs=[])
     py_op = "/" if n.is_true_div else _OP_MAP.get(n.op)
     if py_op is not None:
         if py_op == "::":
@@ -916,7 +1319,8 @@ def _expr_py_binop(n: LeanBinOp) -> PyExpr:
                 return PyList(elts=[left] + right.elts)
             return PyBinOp(left=PyList(elts=[left]), op="+", right=right)
         if py_op == "not_in":
-            return PyCall(func=PyName("not_in"), args=[left, right], kwargs=[])
+            member = PyBinOp(left=left, op="in", right=right)
+            return PyUnaryOp(op="not", operand=member)
         if py_op in _PY_BINOPS:
             return PyBinOp(left=left, op=py_op, right=right)
         return PyCall(func=PyName(py_op), args=[left, right], kwargs=[])
@@ -958,103 +1362,108 @@ def _index(subject: PyExpr, i: int) -> PyExpr:
     return PySubscript(value=subject, slice=PyConstant(i))
 
 
-def _subpatterns(pat: LeanPattern, subject: PyExpr) -> list[tuple[LeanPattern, PyExpr]]:
-    """Pair each part of a structural pattern with the expression it matches."""
-    if isinstance(pat, LeanPatternCtor) and pat.name == "Prod.mk":
-        return [(p, _index(subject, i)) for i, p in enumerate(pat.patterns)]
-    elts, tail = _split_list_pattern(pat)
-    parts = [(p, _index(subject, i)) for i, p in enumerate(elts)]
-    if tail is not None:
-        rest = PySlice(lower=PyConstant(len(elts)), upper=None, step=None)
-        parts.append((tail, PySubscript(value=subject, slice=rest)))
-    return parts
+class _ExprPattern:
+    """One Lean pattern matched against *subject* without a ``match`` statement.
 
+    ``tests`` are the conditions for a match, ``binds`` the names it defines.
+    """
 
-def _pattern_test(pat: LeanPattern, subject: PyExpr) -> PyExpr | None:
-    """Condition for *subject* to match *pat*; None if it always does."""
-    if isinstance(pat, (LeanPatternIdent, LeanPatternWild)):
-        return None
-    if not _is_structural_pattern(pat):
-        value = _pattern_to_expr(pat)
-        return PyBinOp(left=subject, op="==", right=value)
-    test: PyExpr | None = None
-    if pat.name != "Prod.mk":
-        elts, tail = _split_list_pattern(pat)
-        test = PyBinOp(
-            left=PyCall(func=PyName("len"), args=[subject], kwargs=[]),
-            op="==" if tail is None else ">=",
-            right=PyConstant(len(elts)),
-        )
-    for sub, value in _subpatterns(pat, subject):
-        sub_test = _pattern_test(sub, value)
-        if sub_test is not None:
-            test = PyBinOp(left=test, op="and", right=sub_test) if test else sub_test
-    return test
+    def __init__(self, pat: LeanPattern, subject: PyExpr) -> None:
+        self.tests: list[PyExpr] = []
+        self.binds: list[tuple[str, PyExpr]] = []
+        self._visit(pat, subject)
+        self.test = _conjunction(self.tests)
 
+    def bind(self, body: PyExpr) -> PyExpr:
+        """Give *body* the names of the pattern, by applying a lambda."""
+        if not self.binds:
+            return body
+        func = PyLambda(args=[(name, None) for name, _ in self.binds], body=body)
+        return PyCall(func=func, args=[v for _, v in self.binds], kwargs=[])
 
-def _bind_pattern(pat: LeanPattern, subject: PyExpr, body: PyExpr) -> PyExpr:
-    """Give *body* the names bound by *pat*, by applying a lambda."""
-    names: list[str] = []
-    values: list[PyExpr] = []
+    def _compare(self, left: PyExpr, op: str, right: object) -> None:
+        self.tests.append(PyCompare(left, [op], [PyConstant(right)]))
 
-    def collect(p: LeanPattern, value: PyExpr) -> None:
-        if isinstance(p, LeanPatternIdent):
-            names.append(_sanitize_identifier(p.name))
-            values.append(value)
-        elif _is_structural_pattern(p):
-            for sub, sub_value in _subpatterns(p, value):
-                collect(sub, sub_value)
+    def _visit(self, pat: LeanPattern, subject: PyExpr) -> None:
+        ctor = _ctor_name(pat)
+        if ctor is not None:
+            self._visit_ctor(pat, ctor, subject)
+        elif isinstance(pat, LeanPatternIdent):
+            self.binds.append((_sanitize_identifier(pat.name), subject))
+        elif isinstance(pat, (LeanPatternNum, LeanPatternLit)):
+            self._compare(subject, "==", pat.value)
+        elif isinstance(pat, LeanPatternOr):
+            self._visit_or(pat, subject)
 
-    collect(pat, subject)
-    if not names:
-        return body
-    func = PyLambda(args=[(name, None) for name in names], body=body)
-    return PyCall(func=func, args=values, kwargs=[])
+    def _visit_or(self, pat: LeanPatternOr, subject: PyExpr) -> None:
+        result: PyExpr | None = None
+        for p in pat.patterns:
+            option = _ExprPattern(p, subject)
+            if option.binds:
+                self.tests.append(_unsupported("alternatives that bind names"))
+                return
+            if option.test is None:
+                return  # this alternative always matches
+            if result is None:
+                result = option.test
+            else:
+                result = PyBinOp(left=result, op="or", right=option.test)
+        if result is not None:
+            self.tests.append(result)
+
+    def _visit_ctor(self, pat: LeanPattern, ctor: str, subject: PyExpr) -> None:
+        args = pat.patterns if isinstance(pat, LeanPatternCtor) else []
+        if ctor == "none":
+            self._compare(subject, "is", None)
+        elif ctor in ("true", "false"):
+            negated = PyUnaryOp(op="not", operand=subject)
+            self.tests.append(subject if ctor == "true" else negated)
+        elif ctor == "Nat.zero":
+            self._compare(subject, "==", 0)
+        elif ctor == "some":
+            self._compare(subject, "is not", None)
+            self._visit(args[0], subject)
+        elif ctor == "Prod.mk":
+            for i, p in enumerate(args):
+                self._visit(p, _index(subject, i))
+        elif ctor == "Nat.succ":
+            offset, inner = _split_succ(pat)
+            self._compare(subject, ">=", offset)
+            self._visit(inner, PyBinOp(subject, "-", PyConstant(offset)))
+        elif ctor in ("List.nil", "List.cons"):
+            elts, tail = _split_list_pattern(pat)
+            size = PyCall(func=_builtin("len"), args=[subject], kwargs=[])
+            self._compare(size, "==" if tail is None else ">=", len(elts))
+            for i, p in enumerate(elts):
+                self._visit(p, _index(subject, i))
+            if tail is not None:
+                rest = PySlice(lower=PyConstant(len(elts)), upper=None, step=None)
+                self._visit(tail, PySubscript(value=subject, slice=rest))
+        elif args:
+            self.tests.append(_unsupported(f"constructor pattern {ctor}"))
+        else:
+            self.tests.append(PyCompare(subject, ["=="], [_ctor_value(ctor)]))
 
 
 def _expr_py_match(n: LeanMatch) -> PyExpr:
     """Convert a LeanMatch used as a sub-expression into a ternary chain."""
-    subject = _expr_to_py(n.expr)
     if not n.arms:
-        return PyConstant(None)
-    # Start with the last arm as the default value
-    result: PyExpr = _expr_to_py(n.arms[-1].rhs)
-    if _is_structural_pattern(n.arms[-1].pattern):
-        result = _bind_pattern(n.arms[-1].pattern, subject, result)
-    for arm in reversed(n.arms[:-1]):
-        pat = arm.pattern
-        body = _expr_to_py(arm.rhs)
-        if isinstance(pat, LeanPatternWild):
+        return _unsupported("match without arms")
+    scrutinee = _expr_to_py(n.expr)
+    subject = scrutinee if isinstance(scrutinee, PyName) else PyName(_fresh("s"))
+    result: PyExpr | None = None
+    for arm in reversed(n.arms):
+        pattern = _ExprPattern(arm.pattern, subject)
+        body = pattern.bind(_expr_to_py(arm.rhs))
+        # Lean matches are exhaustive, so the last arm needs no test
+        if result is None or pattern.test is None:
             result = body
-        elif _is_structural_pattern(pat):
-            test = _pattern_test(pat, subject)
-            body = _bind_pattern(pat, subject, body)
-            result = PyIfExp(test=test, body=body, orelse=result) if test else body
-        elif isinstance(pat, LeanPatternNum):
-            cond: PyExpr = PyCompare(
-                left=subject, ops=["=="], comparators=[PyConstant(pat.value)]
-            )
-            result = PyIfExp(test=cond, body=body, orelse=result)
-        elif isinstance(pat, LeanPatternCtor) and pat.name in ("true", "false"):
-            cond = (
-                subject if pat.name == "true" else PyUnaryOp(op="not", operand=subject)
-            )
-            result = PyIfExp(test=cond, body=body, orelse=result)
-        elif isinstance(pat, LeanPatternCtor) and pat.name == "none":
-            cond: PyExpr = PyCompare(
-                left=subject, ops=["=="], comparators=[PyName("None")]
-            )
-            result = PyIfExp(test=cond, body=body, orelse=result)
-        elif isinstance(pat, LeanPatternIdent):
-            cond = PyCompare(
-                left=subject,
-                ops=["=="],
-                comparators=[PyName(id=_sanitize_identifier(pat.name))],
-            )
-            result = PyIfExp(test=cond, body=body, orelse=result)
         else:
-            continue
-    return result
+            result = PyIfExp(test=pattern.test, body=body, orelse=result)
+    if subject is scrutinee:
+        return result
+    func = PyLambda(args=[(subject.id, None)], body=result)
+    return PyCall(func=func, args=[scrutinee], kwargs=[])
 
 
 _EXPR_TO_PY = {
@@ -1065,7 +1474,7 @@ _EXPR_TO_PY = {
     LeanChar: lambda n: PyConstant(value=n.value),
     LeanBool: lambda n: PyConstant(value=n.value),
     LeanUnit: lambda _: PyConstant(None),
-    LeanHole: lambda _: PyName("_"),
+    LeanHole: lambda _: _unsupported("_") if "_" in _CTX.locals else PyName("_"),
     LeanSort: lambda _: PyName("type"),
     LeanApp: _expr_py_app,
     LeanBinOp: _expr_py_binop,
@@ -1073,12 +1482,8 @@ _EXPR_TO_PY = {
         op=_UNARY_OP_MAP.get(n.op, n.op), operand=_expr_to_py(n.operand)
     ),
     LeanLambda: _expr_py_lambda,
-    LeanForall: lambda n: PyCall(
-        func=PyName("forall_"), args=[_quant_lambda(n.params, n.body)], kwargs=[]
-    ),
-    LeanExists: lambda n: PyCall(
-        func=PyName("exists_"), args=[_quant_lambda(n.params, n.body)], kwargs=[]
-    ),
+    LeanForall: lambda n: _quantifier("forall_", n),
+    LeanExists: lambda n: _quantifier("exists_", n),
     LeanSigma: lambda _: PyName("tuple"),
     LeanSubtype: lambda n: _lean_type_to_py(n.type),
     LeanIndex: lambda n: PySubscript(
@@ -1088,16 +1493,17 @@ _EXPR_TO_PY = {
     LeanTypeSpec: lambda n: _expr_to_py(n.expr),
     LeanIf: _expr_py_if,
     LeanLet: _expr_py_let,
+    LeanHave: lambda n: _expr_to_py(n.body),
     LeanProj: _expr_py_proj,
     LeanListLit: lambda n: PyList(elts=[_expr_to_py(e) for e in n.elts]),
     LeanTupleLit: lambda n: PyTuple(elts=[_expr_to_py(e) for e in n.elts]),
     LeanStructInst: _expr_py_struct_inst,
     LeanMatch: _expr_py_match,
     LeanDo: lambda n: (
-        _expr_to_py(n.last) if not n.stmts and n.last else PyName("do_block")
+        _expr_to_py(n.last) if not n.stmts and n.last else _unsupported("do")
     ),
-    LeanCalc: lambda _: PyName("calc_block"),
-    LeanBy: lambda _: PyName("by_block"),
+    LeanCalc: lambda _: _unsupported("calc"),
+    LeanBy: lambda _: _unsupported("by"),
     LeanNamedArg: lambda n: _expr_to_py(n.value),
 }
 
@@ -1109,38 +1515,6 @@ def _expr_to_py(node: LeanExpr) -> PyExpr:
     if handler:
         return handler(node)
     return PyName("unknown")
-
-
-def _pattern_to_expr(node: LeanPattern) -> PyExpr:
-    if isinstance(node, LeanPatternIdent):
-        name = _sanitize_identifier(node.name)
-        if name == "none":
-            return PyName("None")
-        return PyName(id=name)
-    elif isinstance(node, LeanPatternWild):
-        return PyName(id="_")
-    elif isinstance(node, LeanPatternNum):
-        return PyConstant(value=node.value)
-    elif isinstance(node, LeanPatternCtor):
-        if node.name == "Prod.mk":
-            return PyTuple(elts=[_pattern_to_expr(p) for p in node.patterns])
-        if _is_structural_pattern(node):
-            pats, tail = _split_list_pattern(node)
-            elts = [_pattern_to_expr(p) for p in pats]
-            if tail is not None:
-                elts.append(PyStarred(value=_pattern_to_expr(tail)))
-            return PyList(elts=elts)
-        name = _sanitize_identifier(node.name)
-        if name == "none":
-            return PyName("None")
-        if name in ("true", "false"):
-            return PyConstant(value=name == "true")
-        return PyName(id=name)
-    elif isinstance(node, LeanPatternOr):
-        if node.patterns:
-            return PyMatchOr(patterns=[_pattern_to_expr(p) for p in node.patterns])
-        return PyName(id="_")
-    return PyName(id="_")
 
 
 # ---------------------------------------------------------------------------

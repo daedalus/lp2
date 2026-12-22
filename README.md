@@ -191,6 +191,23 @@ loses some information:
 | `for` / `while` loops | `let rec` / `match` | parser skips (not yet supported) |
 | Nested `let` chains | `let a := ...; let b := ...` | may produce unusual `def` wrappers |
 
+### Running Python generated from Lean
+
+The output of `lean2py` is meant to run as it is. The Lean library functions it
+uses (`foldl`, `List.range`, ...) are defined at the top of the file. Code that
+cannot be translated raises `NotImplementedError` instead of returning a value.
+Some differences from Lean remain:
+
+| Lean | Generated Python |
+|---|---|
+| `Nat` subtraction stops at 0 | goes negative: `2 - 3` is `-1` |
+| `/` and `%` by 0 or a negative number are defined | raises, or rounds differently |
+| Unlimited recursion | limited by `sys.getrecursionlimit()` |
+| `Option` | `None` or the bare value, so `some none` equals `none` |
+| `theorem` | a function that checks one instance of the statement |
+| `∀` / `∃` over a finite range | checked; any other domain raises |
+| Constant `def k : Nat := 1` | a function: `k()` |
+
 ### No `Std` or `mathlib4` available
 
 The transpiler targets Lean 4.30.0-rc2 without `Std` or `mathlib4`.

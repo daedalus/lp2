@@ -177,6 +177,7 @@ class LeanLexer:
 
     _TRIPLE = {
         "&&&": "AMPAMPAMP",
+        "^^^": "HATHATHAT",
         "|||": "PIPEPIPEPIPE",
         "<<<": "LTLTLT",
         ">>>": "GTGTGT",

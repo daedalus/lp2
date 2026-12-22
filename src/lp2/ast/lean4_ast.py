@@ -320,6 +320,13 @@ class LeanPatternNum(LeanPattern):
 
 
 @dataclass
+class LeanPatternLit(LeanPattern):
+    """A string or character literal pattern."""
+
+    value: str
+
+
+@dataclass
 class LeanPatternStruct(LeanPattern):
     name: str
     fields: list[tuple[str, LeanPattern]]
