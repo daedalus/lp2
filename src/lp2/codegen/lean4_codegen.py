@@ -164,10 +164,15 @@ def _gen_instance(node: LeanInstance) -> str:
 def _gen_params(params: list[LeanParam]) -> str:
     if not params:
         return ""
-    parts = []
-    for p in params:
-        parts.append(_gen_param(p))
-    return " (" + ") (".join(parts) + ")"
+    return "".join(f" {_gen_binder(p)}" for p in params)
+
+
+def _gen_binder(p: LeanParam) -> str:
+    if p.is_inst:
+        return f"[{_gen_expr(p.type)}]" if p.name == "_" else f"[{_gen_param(p)}]"
+    if not p.explicit:
+        return f"{{{_gen_param(p)}}}"
+    return f"({_gen_param(p)})"
 
 
 def _gen_param(p: LeanParam) -> str:

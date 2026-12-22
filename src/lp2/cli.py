@@ -29,9 +29,16 @@ def convert_py_to_lean(source: str) -> str:
     return generate_lean(lean_ast)
 
 
-def convert_lean_to_py(source: str) -> str:
+def convert_lean_to_py(source: str, skipped: list[str] | None = None) -> str:
+    """Translate Lean to Python.
+
+    Definitions the parser could not read are left out of the result; pass a
+    list as *skipped* to collect a message for each.
+    """
     parser = LeanParser(source)
     lean_ast = parser.parse_module()
+    if skipped is not None:
+        skipped.extend(parser.skipped)
     py_ast = lean_to_py(lean_ast)
     return generate_python(py_ast)
 
@@ -73,8 +80,11 @@ def _handle_lean2py() -> int:
         print("Usage: lp2 lean2py <file.lean>")
         return 1
     try:
-        result = convert_lean_to_py(source)
+        skipped: list[str] = []
+        result = convert_lean_to_py(source, skipped)
         print(result)
+        for message in skipped:
+            print(f"Warning: skipped a definition at {message}", file=sys.stderr)
         return 0
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)

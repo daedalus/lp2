@@ -82,6 +82,8 @@ class LeanParser:
         self.lexer = LeanLexer(source)
         self.tokens = self.lexer.tokens
         self.pos = 0
+        # Definitions dropped by error recovery, as "line N: reason"
+        self.skipped: list[str] = []
 
     def _peek(self, offset: int = 0) -> Token:
         idx = self.pos + offset
@@ -151,6 +153,9 @@ class LeanParser:
             if self._peek().kind in ("PUBLIC", "PRIVATE", "PROTECTED"):
                 self._advance()
                 continue
+            if self._peek().value in ("noncomputable", "unsafe"):
+                self._advance()
+                continue
             break
 
     def _parse_cmd(self) -> LeanCommand | None:
@@ -163,9 +168,11 @@ class LeanParser:
         kind = self._peek().kind
         handler = self._MODULE_DISPATCH.get(kind)
         if handler is not None:
+            line = self._peek().line
             try:
                 return getattr(self, handler)()
-            except (SyntaxError, IndexError, RuntimeError):
+            except (SyntaxError, IndexError, RuntimeError) as e:
+                self.skipped.append(f"line {line}: {e}")
                 return None
         if kind in ("HASH_EVAL", "HASH_CHECK"):
             self._advance()
@@ -321,9 +328,13 @@ class LeanParser:
             self._expect(close_kind)
 
             for name in names:
-                params.append(LeanParam(name=name, type=typ, explicit=explicit))
+                params.append(
+                    LeanParam(name=name, type=typ, explicit=explicit, is_inst=inst_imp)
+                )
             if not names and typ is None:
-                params.append(LeanParam(name="_", type=None, explicit=explicit))
+                params.append(
+                    LeanParam(name="_", type=None, explicit=explicit, is_inst=inst_imp)
+                )
         return params
 
     def _parse_inductive(self) -> LeanInductive:
@@ -587,6 +598,23 @@ class LeanParser:
             return LeanTypeSpec(expr=lhs, type=rhs)
         return LeanBinOp(left=lhs, op=op, right=rhs)
 
+    def _at_next_command(self) -> bool:
+        """True if an atom-like token really opens the next command.
+
+        ``@[attr]``, ``partial``, ``noncomputable``, ``unsafe`` and ``end`` lex as
+        atoms, so without this check they are parsed as arguments of the
+        expression that ends the previous definition.
+        """
+        tok = self._peek()
+        if tok.kind != "AT" and tok.value not in (
+            "partial",
+            "noncomputable",
+            "unsafe",
+            "end",
+        ):
+            return False
+        return self._is_command_start()
+
     def _parse_expr_until(self, stop_kinds: set[str]) -> LeanExpr:
         if self._peek().kind in stop_kinds:
             raise SyntaxError(
@@ -603,7 +631,7 @@ class LeanParser:
         while True:
             tok = self._peek()
             kind = tok.kind
-            if kind in stop_kinds:
+            if kind in stop_kinds or self._at_next_command():
                 break
             if kind in BINARY_OPS and PRECEDENCE.get(kind, 0) >= 0:
                 op = BINARY_OPS[kind]
@@ -642,6 +670,8 @@ class LeanParser:
             )
 
         while True:
+            if self._at_next_command():
+                break
             tok = self._peek()
             kind = tok.kind
             if kind in BINARY_OPS and PRECEDENCE.get(kind, 0) >= min_prec:
@@ -939,17 +969,8 @@ class LeanParser:
         if self._peek().kind == "PIPE":
             self._maybe("PIPE")
         arms = []
-        while self._peek().kind in (
-            "ID",
-            "NUM",
-            "WILD",
-            "LPAREN",
-            "BOOL",
-            "STR",
-            "CHAR",
-        ) or (
-            self._peek().kind == "PIPE"
-            and self.tokens[self.pos + 1].kind in ("ID", "NUM", "WILD", "LPAREN")
+        while self._peek().kind in self._PATTERN_DISPATCH or (
+            self._peek().kind == "PIPE" and self._peek(1).kind in self._PATTERN_DISPATCH
         ):
             if self._peek().kind == "PIPE":
                 self._advance()
@@ -959,7 +980,7 @@ class LeanParser:
                 pat_type = self._parse_expr()
             if self._peek().kind == "ARROW" or self._peek().value == "=>":
                 self._advance()
-            rhs = self._parse_expr(7)
+            rhs = self._parse_expr()
             arms.append(LeanMatchArm(pattern=pat, rhs=rhs))
         return LeanMatch(expr=expr, arms=arms)
 
@@ -1101,14 +1122,32 @@ class LeanParser:
         return self._parse_pattern_or()
 
     def _parse_pattern_or(self) -> LeanPattern:
-        left = self._parse_pattern_atom()
+        left = self._parse_pattern_cons()
         if self._maybe("PIPE"):
             patterns = [left]
-            patterns.append(self._parse_pattern_atom())
+            patterns.append(self._parse_pattern_cons())
             while self._maybe("PIPE"):
-                patterns.append(self._parse_pattern_atom())
+                patterns.append(self._parse_pattern_cons())
             return LeanPatternOr(patterns=patterns)
         return left
+
+    def _parse_pattern_cons(self) -> LeanPattern:
+        """``h :: t`` (right-associative), the same pattern as ``List.cons h t``."""
+        head = self._parse_pattern_app()
+        if self._maybe("DOUBLECOLON"):
+            tail = self._parse_pattern_cons()
+            return LeanPatternCtor(name="List.cons", patterns=[head, tail])
+        return head
+
+    def _parse_pattern_app(self) -> LeanPattern:
+        """A constructor applied to space-separated arguments: ``List.cons h t``."""
+        head = self._parse_pattern_atom()
+        if not isinstance(head, LeanPatternIdent):
+            return head
+        args = []
+        while self._peek().kind in self._PATTERN_DISPATCH:
+            args.append(self._parse_pattern_atom())
+        return LeanPatternCtor(name=head.name, patterns=args) if args else head
 
     def _ppat_wild(self) -> LeanPattern:
         self._advance()
@@ -1123,25 +1162,26 @@ class LeanParser:
 
     def _ppat_id(self) -> LeanPattern:
         name = self._advance().value
-        if self._peek().kind == "LPAREN":
-            self._advance()
-            sub_patterns = []
-            if self._peek().kind != "RPAREN":
-                sub_patterns.append(self._parse_pattern())
-                while self._maybe("COMMA"):
-                    sub_patterns.append(self._parse_pattern())
-            self._expect("RPAREN")
-            return LeanPatternCtor(name=name, patterns=sub_patterns)
-        elif self._peek().kind == "LBRACK":
-            self._advance()
-            sub_patterns = []
-            if self._peek().kind != "RBRACK":
-                sub_patterns.append(self._parse_pattern())
-                while self._maybe("COMMA"):
-                    sub_patterns.append(self._parse_pattern())
-            self._expect("RBRACK")
-            return LeanPatternCtor(name=name, patterns=sub_patterns)
+        while self._peek().kind == "DOT" and self._peek(1).kind == "ID":
+            self._advance()  # consume DOT
+            name += "." + self._advance().value
+        if name == "List.nil":
+            return LeanPatternCtor(name=name, patterns=[])
         return LeanPatternIdent(name=name)
+
+    def _ppat_lbrack(self) -> LeanPattern:
+        """``[a, b]``, the same pattern as ``a :: b :: []``."""
+        self._advance()
+        elts = []
+        if self._peek().kind != "RBRACK":
+            elts.append(self._parse_pattern())
+            while self._maybe("COMMA"):
+                elts.append(self._parse_pattern())
+        self._expect("RBRACK")
+        result: LeanPattern = LeanPatternCtor(name="List.nil", patterns=[])
+        for e in reversed(elts):
+            result = LeanPatternCtor(name="List.cons", patterns=[e, result])
+        return result
 
     def _ppat_lparen(self) -> LeanPattern:
         self._advance()
@@ -1149,6 +1189,11 @@ class LeanParser:
             self._advance()
             return LeanPatternCtor(name="Unit.unit", patterns=[])
         pat = self._parse_pattern()
+        if self._peek().kind == "COMMA":
+            elts = [pat]
+            while self._maybe("COMMA"):
+                elts.append(self._parse_pattern())
+            pat = LeanPatternCtor(name="Prod.mk", patterns=elts)
         self._expect("RPAREN")
         return pat
 
@@ -1164,6 +1209,7 @@ class LeanParser:
         "BOOL": "_ppat_bool",
         "ID": "_ppat_id",
         "LPAREN": "_ppat_lparen",
+        "LBRACK": "_ppat_lbrack",
         "STR": "_ppat_str",
         "CHAR": "_ppat_char",
     }
@@ -1203,7 +1249,10 @@ class LeanParser:
         save = self.pos
         self._skip_attributes_and_visibility()
         tok = self._peek()
-        is_cmd = tok.kind in self._COMMAND_START_KINDS or tok.value == "end"
+        is_cmd = tok.kind in self._COMMAND_START_KINDS or tok.value in (
+            "end",
+            "partial",  # by value: "∂" shares the PARTIAL kind
+        )
         self.pos = save
         return is_cmd
 

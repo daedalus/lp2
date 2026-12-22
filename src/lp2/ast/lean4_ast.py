@@ -55,6 +55,7 @@ class LeanParam(LeanNode):
     type: LeanExpr | None
     default: LeanExpr | None = None
     explicit: bool = True
+    is_inst: bool = False  # instance-implicit binder: [Inhabited α]
 
 
 @dataclass
@@ -207,6 +208,7 @@ class LeanBinOp(LeanExpr):
     left: LeanExpr
     op: str
     right: LeanExpr
+    is_true_div: bool = False  # set for `/` on a non-integer type
 
 
 @dataclass
