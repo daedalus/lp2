@@ -1,5 +1,7 @@
 import dataclasses
 import keyword
+from collections.abc import Callable
+from typing import Any
 
 from lp2.ast.lean4_ast import *
 from lp2.ast.python_ast import *
@@ -11,6 +13,7 @@ class _Ctx:
 
     def __init__(self) -> None:
         self.defs: set[str] = set()  # dotted def names defined in the module
+        self.explicit: dict[str, list[str]] = {}  # def name -> explicit params
         self.structs: dict[str, set[str]] = {}  # structure name -> field names
         self.locals: set[str] = set()  # names bound in the current def
         self.local_types: dict[str, str] = {}  # param name -> head type name
@@ -91,6 +94,7 @@ def _collect_module_names(cmds: list[LeanCommand]) -> None:
             _collect_module_names(c.commands)
         elif isinstance(c, LeanDef):
             _CTX.defs.add(c.name)
+            _CTX.explicit[c.name] = [p.name for p in c.params if p.explicit]
         elif isinstance(c, (LeanStructure, LeanClass)):
             _CTX.structs[c.name] = {f.name for f in c.fields}
 
@@ -116,7 +120,11 @@ def lean_to_py(node: LeanNode) -> PyNode:
         for cmd in node.body:
             body.extend(_cmd_to_stmts(cmd))
         # Prepend typing imports for Any/Optional fallback type annotations
-        header: list[PyStmt] = [PyImport(names=["typing.Any", "typing.Optional"])]
+        # Lazy annotations: Lean types such as `Fin n` refer to parameters
+        header: list[PyStmt] = [
+            PyImport(names=["__future__.annotations"]),
+            PyImport(names=["typing.Any", "typing.Optional"]),
+        ]
         if _has_structure(node.body):
             header.append(PyImport(names=["dataclasses.dataclass"]))
         return PyModule(body=header + body)
@@ -211,8 +219,8 @@ def _head_name(t: LeanExpr | None) -> str | None:
 
 
 def _lift_foralls(
-    expr: LeanExpr | None, add_param
-) -> LeanExpr | None:  # noqa: ANN001
+    expr: LeanExpr | None, add_param: Callable[[LeanParam], None]
+) -> LeanExpr | None:
     """Strip leading ∀ binders (also under `let`s), passing each to add_param."""
     if isinstance(expr, LeanForall):
         for fp in expr.params:
@@ -266,6 +274,8 @@ def _translate_def(node: LeanDef, in_class: bool = False) -> PyFunctionDef:
         p.name: h for p in node.params if (h := _head_name(p.type)) is not None
     }
     _fill_struct_name(node.value, _head_name(node.return_type))
+    if isinstance(node.return_type, LeanSubtype):
+        node = dataclasses.replace(node, value=_erase_subtype_proof(node.value))
     name = _sanitize_identifier(node.name)
     py_args_raw = []
     # Type arguments and instances are never passed at a call site
@@ -351,6 +361,21 @@ def _instance_to_stmt(node: LeanInstance) -> PyStmt:
 
 
 def _structure_to_class(node: LeanStructure) -> PyClassDef:
+    global _type_vars
+    outer_type_vars = _type_vars
+    _type_vars = {
+        p.name
+        for p in node.params
+        if isinstance(p.type, LeanSort)
+        or (isinstance(p.type, LeanIdent) and p.type.name in ("Type", "Sort"))
+    }
+    try:
+        return _translate_structure(node)
+    finally:
+        _type_vars = outer_type_vars
+
+
+def _translate_structure(node: LeanStructure) -> PyClassDef:
     body = []
     for field in node.fields:
         py_ann = _lean_type_to_py(field.type) if field.type else None
@@ -623,7 +648,7 @@ def _expr_py_app(n: LeanApp) -> PyExpr:
         target = _proj_target(func)
         if target[0] == "method":
             # generalized field notation: `e.f a b` is `T.f e a b`
-            return PyCall(func=target[1], args=[target[2]] + py_args, kwargs=[])
+            return _method_call(target, py_args)
         return PyCall(func=target[1], args=py_args, kwargs=[])
     return PyCall(func=_expr_to_py(func), args=py_args, kwargs=[])
 
@@ -638,7 +663,27 @@ def _dotted_path(n: LeanExpr) -> list[str] | None:
     return None
 
 
-def _proj_target(n: LeanProj) -> tuple[str, PyExpr, PyExpr | None]:
+# ("value", expr) or ("method", func, receiver[, module def name])
+_ProjTarget = tuple[Any, ...]
+
+
+def _method_call(target: _ProjTarget, args: list[PyExpr]) -> PyExpr:
+    """Call `f(receiver, *args)`; partially apply a module def given too few args."""
+    _, fn, receiver = target[:3]
+    call_args = [receiver] + args
+    if len(target) == 4:
+        missing = _CTX.explicit.get(target[3], [])[len(call_args) :]
+        if missing:
+            names = _dedup_names(missing)
+            rest = [PyName(a) for a in names]
+            return PyLambda(
+                args=[(a, None) for a in names],
+                body=PyCall(func=fn, args=call_args + rest, kwargs=[]),
+            )
+    return PyCall(func=fn, args=call_args, kwargs=[])
+
+
+def _proj_target(n: LeanProj) -> _ProjTarget:
     """Decide how to render a projection.
 
     Returns ("value", expr, None) for a complete expression, or
@@ -649,6 +694,11 @@ def _proj_target(n: LeanProj) -> tuple[str, PyExpr, PyExpr | None]:
         # anonymous-constructor projection: `p.1` is the first component
         sub = PySubscript(value=_expr_to_py(n.expr), slice=PyConstant(int(n.field) - 1))
         return ("value", sub, None)
+    if n.field == "val" and not _is_struct_field(n):
+        # Subtype/Fin `.val`: proofs are erased, the value is the value itself
+        return ("value", _expr_to_py(n.expr), None)
+    if n.field == "property" and not _is_struct_field(n):
+        return ("value", PyConstant(True), None)
     path = _dotted_path(n)
     if path is not None and path[0][:1].isupper():
         dotted = ".".join(path)
@@ -666,14 +716,30 @@ def _proj_target(n: LeanProj) -> tuple[str, PyExpr, PyExpr | None]:
             return ("value", attr, None)
         if ty is not None and f"{ty}.{n.field}" in _CTX.defs:
             fn = PyName(_sanitize_identifier(f"{ty}.{n.field}"))
-            return ("method", fn, receiver)
+            return ("method", fn, receiver, f"{ty}.{n.field}")
     return ("method", PyName(_sanitize_identifier(n.field)), receiver)
+
+
+def _is_struct_field(n: LeanProj) -> bool:
+    if not isinstance(n.expr, LeanIdent):
+        return False
+    ty = _CTX.local_types.get(n.expr.name)
+    return ty is not None and n.field in _CTX.structs.get(ty, set())
+
+
+def _erase_subtype_proof(value: LeanExpr | None) -> LeanExpr | None:
+    """`⟨v, proof⟩ : {x // P}` becomes `v` (also at the end of a `let` chain)."""
+    if isinstance(value, LeanTupleLit) and len(value.elts) == 2:
+        return value.elts[0]
+    if isinstance(value, (LeanLet, LeanHave)):
+        return dataclasses.replace(value, body=_erase_subtype_proof(value.body))
+    return value
 
 
 def _expr_py_proj(n: LeanProj) -> PyExpr:
     target = _proj_target(n)
     if target[0] == "method":
-        return PyCall(func=target[1], args=[target[2]], kwargs=[])
+        return _method_call(target, [])
     return target[1]
 
 

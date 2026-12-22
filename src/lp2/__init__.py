@@ -30,17 +30,21 @@ def py_to_lean(source: str) -> str:
     return generate_lean(lean_ast)
 
 
-def lean_to_py(source: str) -> str:
+def lean_to_py(source: str, strict: bool = False) -> str:
     """Translate Lean 4 source code to Python.
+
+    Commands outside the supported subset are kept in the output as
+    ``# lp2: untranslated Lean`` comments.
 
     Args:
         source: Valid Lean 4 source (supported subset).
+        strict: Raise instead of emitting comments for untranslated commands.
 
     Returns:
         Equivalent Python source with type hints.
 
     Raises:
-        SyntaxError: If the Lean source is invalid.
+        SyntaxError: If ``strict`` is set and a command could not be parsed.
     """
     from lp2.codegen.python_codegen import generate_python
     from lp2.parser.lean_parser import LeanParser
@@ -48,5 +52,7 @@ def lean_to_py(source: str) -> str:
 
     parser = LeanParser(source)
     lean_ast = parser.parse_module()
+    if strict and parser.skipped:
+        raise SyntaxError("Untranslated Lean commands:\n" + "\n".join(parser.skipped))
     py_ast = _transform(lean_ast)
     return generate_python(py_ast)

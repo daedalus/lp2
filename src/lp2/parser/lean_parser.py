@@ -126,11 +126,7 @@ class LeanParser:
     def _at_stop(self) -> bool:
         """True if the next token begins a line at or left of the stop column."""
         tok = self._peek()
-        return (
-            tok.kind != "EOF"
-            and self._starts_line()
-            and tok.col <= self._stop_col
-        )
+        return tok.kind != "EOF" and self._starts_line() and tok.col <= self._stop_col
 
     def _with_stop_col(self, col: int, fn):  # noqa: ANN001
         saved = self._stop_col
@@ -220,7 +216,10 @@ class LeanParser:
             self._advance()
         kind = self._peek().kind
         handler = self._MODULE_DISPATCH.get(kind)
-        if kind in ("PARTIAL", "MUTUAL") and self._peek().value in ("partial", "mutual"):
+        if kind in ("PARTIAL", "MUTUAL") and self._peek().value in (
+            "partial",
+            "mutual",
+        ):
             handler = "_parse_def"
         if handler is None and kind not in ("HASH_EVAL", "HASH_CHECK"):
             self.pos = start
@@ -268,9 +267,7 @@ class LeanParser:
             ):
                 break
             self._advance()
-        end = self._peek().pos if self._peek().kind != "EOF" else len(
-            self.lexer.source
-        )
+        end = self._peek().pos if self._peek().kind != "EOF" else len(self.lexer.source)
         text = self.lexer.source[start_tok.pos : end].rstrip()
         if not reason:
             reason = f"unsupported syntax {start_tok.value!r}"
@@ -553,7 +550,9 @@ class LeanParser:
                 mt_params: list[LeanParam] = []
                 while self._peek().kind in ("ID", "WILD", "LPAREN", "LBRACE", "LBRACK"):
                     if self._peek().kind == "ID":
-                        mt_params.append(LeanParam(name=self._advance().value, type=None))
+                        mt_params.append(
+                            LeanParam(name=self._advance().value, type=None)
+                        )
                     elif self._peek().kind == "WILD":
                         self._advance()
                         mt_params.append(LeanParam(name="_", type=None))
@@ -1501,12 +1500,14 @@ class LeanParser:
             if iter_count > max_iter:
                 raise RuntimeError("_skip_tactic_body: max iterations exceeded")
             iter_count += 1
-            if depth == 0 and self._is_command_start():
+            if depth == 0 and (self._is_command_start() or self._at_stop()):
                 break
             tok = self._peek()
             if tok.kind in ("LBRACK", "LPAREN", "LBRACE"):
                 depth += 1
             elif tok.kind in ("RBRACK", "RPAREN", "RBRACE"):
+                if depth == 0:
+                    break  # closes a bracket opened before `by`: `⟨x, by simp⟩`
                 depth -= 1
             self._advance()
 
