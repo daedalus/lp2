@@ -374,3 +374,10 @@ class PyMatchOr(PyExpr):
     """OR pattern inside a match case: ``case 0 | 1 | 2:``."""
 
     patterns: list[PyExpr]
+
+
+@dataclass
+class PyRaw(PyStmt):
+    """Module-level Python source, emitted as it is."""
+
+    text: str

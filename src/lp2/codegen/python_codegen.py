@@ -254,6 +254,7 @@ def _gen_stmt_TypeAlias(node: PyTypeAlias, indent: int) -> str:
 
 
 _STMT_GEN = {
+    PyRaw: lambda node, _: node.text,
     PyFunctionDef: _gen_stmt_FunctionDef,
     PyClassDef: _gen_stmt_ClassDef,
     PyReturn: _gen_stmt_Return,
@@ -333,33 +334,58 @@ def _gen_expr_Constant(node: PyConstant, indent: int = 0) -> str:
 _PY_BINOP_PREC: dict[str, int] = {
     "or": 1,
     "and": 2,
-    "+": 5,
-    "-": 5,
-    "*": 6,
-    "/": 6,
-    "//": 6,
-    "%": 6,
-    "**": 7,
+    "|": 5,
+    "^": 6,
+    "&": 7,
+    "<<": 8,
+    ">>": 8,
+    "+": 9,
+    "-": 9,
+    "*": 10,
+    "/": 10,
+    "//": 10,
+    "%": 10,
+    "@": 10,
+    "**": 12,
 }
+_COMPARE_PREC = 4
 
 
 def _py_binop_prec(op: str) -> int:
-    return _PY_BINOP_PREC.get(op, 4)
+    return _PY_BINOP_PREC.get(op, _COMPARE_PREC)
 
 
 def _gen_py_binop_operand(node: PyExpr, parent_op: str, is_right: bool) -> str:
+    parent_prec = _py_binop_prec(parent_op)
     if isinstance(node, PyBinOp):
         child_prec = _py_binop_prec(node.op)
-        parent_prec = _py_binop_prec(parent_op)
-        # `**` is right-associative, so its *left* operand needs the parens
-        same_side_needs_parens = (not is_right) if parent_op == "**" else is_right
+        if parent_prec == _COMPARE_PREC:
+            # `a == b == c` is a chain in Python, not `(a == b) == c`
+            same_prec_needs_parens = True
+        else:
+            # `**` is right-associative, so its *left* operand needs the parens
+            same_prec_needs_parens = (not is_right) if parent_op == "**" else is_right
         if child_prec < parent_prec or (
-            same_side_needs_parens and child_prec == parent_prec
+            same_prec_needs_parens and child_prec == parent_prec
         ):
             return f"({_gen_expr_BinOp(node)})"
-    elif isinstance(node, (PyIfExp, PyCompare, PyBoolOp)):
+    elif isinstance(node, (PyIfExp, PyBoolOp)):
         return f"({_gen_expr(node)})"
+    elif isinstance(node, PyCompare) and parent_prec >= _COMPARE_PREC:
+        return f"({_gen_expr(node)})"
+    elif isinstance(node, PyUnaryOp) and parent_op == "**" and not is_right:
+        return _gen_atom(node)
     return _gen_expr(node)
+
+
+def _gen_atom(node: PyExpr) -> str:
+    """Generate an operand of `not`, unary `-`, a call, an index or `.attr`."""
+    text = _gen_expr(node)
+    if isinstance(node, (PyBinOp, PyCompare, PyIfExp, PyBoolOp)) or (
+        isinstance(node, PyUnaryOp) and node.op != "not"  # `not x` has its own
+    ):
+        return f"({text})"
+    return text
 
 
 def _gen_expr_BinOp(node: PyBinOp, indent: int = 0) -> str:
@@ -369,7 +395,7 @@ def _gen_expr_BinOp(node: PyBinOp, indent: int = 0) -> str:
 
 
 def _gen_expr_UnaryOp(node: PyUnaryOp, indent: int = 0) -> str:
-    operand = _gen_expr(node.operand)
+    operand = _gen_atom(node.operand)
     sep = " " if node.op.isalpha() else ""
     result = f"{node.op}{sep}{operand}"
     if node.op == "not":
@@ -391,22 +417,25 @@ def _gen_expr_BoolOp(node: PyBoolOp, indent: int = 0) -> str:
 def _gen_expr_Call(node: PyCall, indent: int = 0) -> str:
     args = [_gen_expr(a) for a in node.args]
     kwargs = [f"{k}={_gen_expr(v)}" for k, v in node.kwargs]
-    return f"{_gen_expr(node.func)}({', '.join(args + kwargs)})"
+    return f"{_gen_atom(node.func)}({', '.join(args + kwargs)})"
 
 
 def _gen_expr_IfExp(node: PyIfExp, indent: int = 0) -> str:
     test_str = _gen_expr(node.test)
     if isinstance(node.test, PyIfExp):
         test_str = f"({test_str})"
-    return f"{_gen_expr(node.body)} if {test_str} else {_gen_expr(node.orelse)}"
+    body_str = _gen_expr(node.body)
+    if isinstance(node.body, PyIfExp):
+        body_str = f"({body_str})"
+    return f"{body_str} if {test_str} else {_gen_expr(node.orelse)}"
 
 
 def _gen_expr_Attribute(node: PyAttribute, indent: int = 0) -> str:
-    return f"{_gen_expr(node.value)}.{node.attr}"
+    return f"{_gen_atom(node.value)}.{node.attr}"
 
 
 def _gen_expr_Subscript(node: PySubscript, indent: int = 0) -> str:
-    return f"{_gen_expr(node.value)}[{_gen_expr(node.slice)}]"
+    return f"{_gen_atom(node.value)}[{_gen_expr(node.slice)}]"
 
 
 def _gen_expr_Slice(node: PySlice, indent: int = 0) -> str:
