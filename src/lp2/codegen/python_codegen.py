@@ -344,6 +344,8 @@ def _gen_py_binop_operand(node: PyExpr, parent_op: str, is_right: bool) -> str:
         parent_prec = _py_binop_prec(parent_op)
         if child_prec < parent_prec or (is_right and child_prec == parent_prec):
             return f"({_gen_expr_BinOp(node)})"
+    if isinstance(node, PyIfExp):
+        return f"({_gen_expr(node)})"
     return _gen_expr(node)
 
 
