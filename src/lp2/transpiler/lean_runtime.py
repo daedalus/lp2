@@ -15,6 +15,10 @@ from lp2.ast.python_ast import *
 
 UNSUPPORTED = "lp2_unsupported"
 
+# Lean's `default` depends on the type, which Python does not know. It mostly
+# stands for an index out of range, so evaluating it is that error.
+DEFAULT = "lp2_default"
+
 # `value.method args`, as a function whose first argument is the value.
 # Builtins are qualified because a module may define `len`, `map`, `max`...
 _METHODS = {
@@ -149,6 +153,9 @@ def _function(name: str) -> str | None:
             f"        raise NotImplementedError({message!r})\n"
             f"    return builtins.{decide}(p(x) for x in domain)"
         )
+    if name == DEFAULT:
+        message = "no value here; Lean uses the default of the type"
+        return f"def {name}():\n    raise IndexError({message!r})"
     if name == UNSUPPORTED:
         return f"def {name}(what):\n    raise NotImplementedError(what)"
     return None

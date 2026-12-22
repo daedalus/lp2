@@ -373,7 +373,10 @@ def _gen_expr_StructInst(node: LeanExpr, parent_prec: int = 0) -> str:
 
 
 def _gen_expr_Proj(node: LeanExpr, parent_prec: int = 0) -> str:
-    return f"{_gen_expr(node.expr)}.{node.field}"
+    base = _gen_expr(node.expr)
+    if _needs_parens(node.expr):
+        base = f"({base})"
+    return f"{base}.{node.field}"
 
 
 def _gen_arm_value(arm: LeanMatchArm, node: LeanMatch) -> str:

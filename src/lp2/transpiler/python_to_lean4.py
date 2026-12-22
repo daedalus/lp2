@@ -4,6 +4,13 @@ import inspect
 from lp2.ast.lean4_ast import *
 from lp2.ast.python_ast import *
 from lp2.parser.python_parser import parse_python
+from lp2.transpiler.python_types import (
+    FLOAT,
+    NAT,
+    TypeInference,
+    Types,
+    list_of,
+)
 
 # Config: when True, map Python `int` to `Nat` instead of `Int`.
 # Nat works with omega and supports structural recursion.
@@ -120,14 +127,10 @@ def _make_get_helper() -> LeanDef:
 
 
 def _make_list_add_instance() -> LeanInstance:
-    elem_type = LeanIdent("Nat") if USE_NAT else LeanIdent("Int")
     return LeanInstance(
         name="",
-        params=[],
-        type=LeanApp(
-            func=LeanIdent("Add"),
-            arg=LeanApp(func=LeanIdent("List"), arg=elem_type),
-        ),
+        params=[_ELEM_PARAM],
+        type=LeanApp(func=LeanIdent("Add"), arg=_ELEM_LIST),
         methods=[
             LeanDef(
                 name="add",
@@ -241,6 +244,11 @@ _imported_modules: dict[str, object] = {}
 _generated_helpers: list[LeanCommand] = []
 _transpiling_helper: bool = False
 _bool_funcs: set[str] = set()  # functions annotated `-> bool`
+_result_types: Types = {}  # annotated result types of the module's functions
+_local_types: Types = {}  # variables of the function being translated
+_DEFAULT_TYPE = LeanIdent("Nat") if USE_NAT else LeanHole()
+_loop_result_type: LeanExpr = _DEFAULT_TYPE
+_loop_count: int = 0  # loops seen so far in the function being translated
 _bool_names: set[str] = set()  # bool variables of the function being translated
 
 
@@ -266,7 +274,10 @@ def py_to_lean(node: PyNode) -> LeanNode:
         _generated_helpers, \
         _transpiling_helper, \
         _bool_funcs, \
-        _bool_names
+        _bool_names, \
+        _result_types, \
+        _local_types, \
+        _loop_result_type
     _uses_subscript = False
     _uses_list = False
     _uses_set = False
@@ -276,7 +287,15 @@ def py_to_lean(node: PyNode) -> LeanNode:
     _transpiling_helper = False
     _bool_names = set()
     _bool_funcs = set()
+    _result_types = {}
+    _local_types = {}
+    _loop_result_type = _DEFAULT_TYPE
     if isinstance(node, PyModule):
+        _result_types = {
+            s.name: _py_type_to_lean_type(s.return_type)
+            for s in node.body
+            if isinstance(s, PyFunctionDef) and s.return_type is not None
+        }
         _bool_funcs = {
             s.name
             for s in node.body
@@ -457,14 +476,40 @@ def _collect_bool_names(node: PyFunctionDef) -> set[str]:
     return names - {name for name, is_bool in assigned.items() if not is_bool}
 
 
+def _infer_type(node: PyExpr | None) -> LeanExpr | None:
+    return TypeInference(_result_types, _py_type_to_lean_type).infer(node, _local_types)
+
+
+def _var_type(name: str) -> LeanExpr:
+    return _local_types.get(name, _DEFAULT_TYPE)
+
+
+def _collect_local_types(node: PyFunctionDef) -> Types:
+    params = dict(_local_types)  # an inner function sees the outer variables
+    for arg, annotation, _ in node.args:
+        params.pop(arg, None)
+        if annotation is not None:
+            params[arg] = _py_type_to_lean_type(annotation)
+    body = node.body
+    if _contains_yield(body):
+        body = _transform_generator_body(body)
+    return TypeInference(_result_types, _py_type_to_lean_type).local_types(body, params)
+
+
 def _func_to_lean(node: PyFunctionDef) -> LeanDef:
-    global _bool_names
-    outer_bool_names = _bool_names
+    global _bool_names, _local_types, _loop_result_type, _loop_count
+    outer = _bool_names, _local_types, _loop_result_type, _loop_count
+    _loop_count = 0
     _bool_names = _collect_bool_names(node)
+    _local_types = _collect_local_types(node)
+    # What follows a loop is translated into it, so it returns what we return
+    _loop_result_type = (
+        _py_type_to_lean_type(node.return_type) if node.return_type else _DEFAULT_TYPE
+    )
     try:
         return _translate_func(node)
     finally:
-        _bool_names = outer_bool_names
+        _bool_names, _local_types, _loop_result_type, _loop_count = outer
 
 
 def _translate_func(node: PyFunctionDef) -> LeanDef:
@@ -737,6 +782,34 @@ def _stmt_to_lean_cmd(node: PyStmt) -> LeanCommand | None:
 # ── Dispatch handlers for _stmts_to_lean_expr (fold helpers) ────────
 
 
+def _let_type(target: PyExpr, value: PyExpr | None) -> LeanExpr | None:
+    """Type to write in a ``let``, where Lean would infer another one.
+
+    In ``t = 0`` before ``t += 0.5``, and in ``xs = []``, the value alone does not
+    show the variable's type.
+    """
+    if not isinstance(target, PyName) or target.id not in _local_types:
+        return None
+    typ = _local_types[target.id]
+    if typ == FLOAT and _infer_type(value) == NAT:
+        return typ
+    if value == PyList(elts=[]) and typ != list_of(None):
+        return typ
+    return None
+
+
+def _arith(op: str, left: PyExpr, right: PyExpr) -> LeanBinOp:
+    """Arithmetic on *left* and *right*; Lean does not convert Nat to Float."""
+    lean_left, lean_right = _expr_to_lean(left), _expr_to_lean(right)
+    types = _infer_type(left), _infer_type(right)
+    if op in ("+", "-", "*", "/"):
+        if types == (NAT, FLOAT) and not isinstance(left, PyConstant):
+            lean_left = LeanProj(expr=lean_left, field="toFloat")
+        elif types == (FLOAT, NAT) and not isinstance(right, PyConstant):
+            lean_right = LeanProj(expr=lean_right, field="toFloat")
+    return LeanBinOp(left=lean_left, op=op, right=lean_right)
+
+
 def _fold_assign_like(s, result: LeanExpr) -> LeanExpr:
     target = _assign_target_name(s.target)
     if isinstance(s.target, PySubscript):
@@ -746,7 +819,7 @@ def _fold_assign_like(s, result: LeanExpr) -> LeanExpr:
     return LeanLet(
         name=_escape_name(target),
         params=[],
-        type=None,
+        type=_let_type(s.target, s.value),
         value=value,
         body=result,
     )
@@ -755,14 +828,9 @@ def _fold_assign_like(s, result: LeanExpr) -> LeanExpr:
 def _fold_aug_assign(s: PyAugAssign, result: LeanExpr) -> LeanExpr:
     target = _assign_target_name(s.target)
     op = _strip_aug_op(s.op)
-    value = _expr_to_lean(s.value)
+    value: LeanExpr = _arith(op, s.target, s.value)
     if isinstance(s.target, PySubscript):
-        target_expr = _expr_to_lean(s.target)
-        binop = LeanBinOp(left=target_expr, op=op, right=value)
-        value = _make_subscript_assign(s.target, binop)
-    else:
-        target_expr = _expr_to_lean(s.target)
-        value = LeanBinOp(left=target_expr, op=op, right=value)
+        value = _make_subscript_assign(s.target, value)
     return LeanLet(
         name=_escape_name(target),
         params=[],
@@ -823,24 +891,41 @@ def _fold_if(s: PyIf, result: LeanExpr) -> LeanExpr:
     return LeanIf(cond=test, then_expr=then_body, else_expr=else_body)
 
 
+def _new_loop_name(base: str) -> str:
+    """Name for a loop, distinct from the others in the same function.
+
+    Loops are nested in Lean, whether they are nested or consecutive in Python.
+    """
+    global _loop_count
+    _loop_count += 1
+    return base if _loop_count == 1 else f"{base}_{_loop_count}"
+
+
+def _loop_body(stmts: list[PyStmt], carried: set[str]) -> LeanExpr:
+    if carried and isinstance(stmts[-1], (PyFor, PyWhile)):
+        # When the inner loop ends, go on with this one
+        stmts = [*stmts, PyContinue()]
+    return _stmts_to_lean_expr(stmts)
+
+
 def _fold_while(s: PyWhile, result: LeanExpr) -> LeanExpr:
+    loop_name = _new_loop_name("while_loop")
     carried = _find_carried_vars(s.body, s.test)
-    body = _stmts_to_lean_expr(s.body)
-    body = _replace_carried_assign(body, carried, "while_loop")
+    body = _loop_body(s.body, carried)
+    body = _replace_carried_assign(body, carried, loop_name)
     test = _to_bool(_expr_to_lean(s.test), s.test)
     body = LeanIf(cond=test, then_expr=body, else_expr=result)
 
-    hole_type = LeanIdent("Nat") if USE_NAT else LeanHole()
-    loop_params = [LeanParam(name=v, type=hole_type) for v in sorted(carried)]
+    loop_params = [LeanParam(name=v, type=_var_type(v)) for v in sorted(carried)]
     init_args = [LeanIdent(v) for v in sorted(carried)]
 
     loop_call: LeanExpr = (
-        LeanApp(func=LeanIdent("while_loop"), arg=init_args[0])
+        LeanApp(func=LeanIdent(loop_name), arg=init_args[0])
         if len(init_args) == 1
         else LeanUnit()
     )
     if len(init_args) > 1:
-        loop_call = LeanApp(func=LeanIdent("while_loop"), arg=init_args[0])
+        loop_call = LeanApp(func=LeanIdent(loop_name), arg=init_args[0])
         for a in init_args[1:]:
             loop_call = LeanApp(func=loop_call, arg=a)
 
@@ -848,29 +933,35 @@ def _fold_while(s: PyWhile, result: LeanExpr) -> LeanExpr:
         return body
 
     return LeanLet(
-        name="while_loop",
+        name=loop_name,
         params=loop_params,
-        type=hole_type,
+        type=_loop_result_type,
         value=body,
         body=loop_call,
         is_rec=True,
     )
 
 
-def _prepend_arg_to_loop(expr: LeanExpr, arg_expr: LeanExpr) -> LeanExpr:
+def _prepend_arg_to_loop(
+    expr: LeanExpr, loop_name: str, arg_expr: LeanExpr
+) -> LeanExpr:
     if (
         isinstance(expr, LeanApp)
         and isinstance(expr.func, LeanIdent)
-        and expr.func.name == "loop"
+        and expr.func.name == loop_name
     ):
-        return LeanApp(func=LeanApp(func=LeanIdent("loop"), arg=arg_expr), arg=expr.arg)
+        return LeanApp(
+            func=LeanApp(func=LeanIdent(loop_name), arg=arg_expr), arg=expr.arg
+        )
     if isinstance(expr, LeanApp):
-        return LeanApp(func=_prepend_arg_to_loop(expr.func, arg_expr), arg=expr.arg)
+        return LeanApp(
+            func=_prepend_arg_to_loop(expr.func, loop_name, arg_expr), arg=expr.arg
+        )
     if isinstance(expr, LeanIf):
         return LeanIf(
             cond=expr.cond,
-            then_expr=_prepend_arg_to_loop(expr.then_expr, arg_expr),
-            else_expr=_prepend_arg_to_loop(expr.else_expr, arg_expr)
+            then_expr=_prepend_arg_to_loop(expr.then_expr, loop_name, arg_expr),
+            else_expr=_prepend_arg_to_loop(expr.else_expr, loop_name, arg_expr)
             if expr.else_expr
             else None,
         )
@@ -879,10 +970,23 @@ def _prepend_arg_to_loop(expr: LeanExpr, arg_expr: LeanExpr) -> LeanExpr:
             name=expr.name,
             params=expr.params,
             type=expr.type,
-            value=_prepend_arg_to_loop(expr.value, arg_expr) if expr.value else None,
-            body=_prepend_arg_to_loop(expr.body, arg_expr),
+            value=_prepend_arg_to_loop(expr.value, loop_name, arg_expr)
+            if expr.value
+            else None,
+            body=_prepend_arg_to_loop(expr.body, loop_name, arg_expr),
             is_mut=expr.is_mut,
             is_rec=expr.is_rec,
+        )
+    if isinstance(expr, LeanMatch):
+        return LeanMatch(
+            expr=expr.expr,
+            arms=[
+                LeanMatchArm(
+                    pattern=arm.pattern,
+                    rhs=_prepend_arg_to_loop(arm.rhs, loop_name, arg_expr),
+                )
+                for arm in expr.arms
+            ],
         )
     return expr
 
@@ -894,6 +998,7 @@ def _make_for_range_loop(
     carried: set[str],
     result: LeanExpr,
 ) -> LeanExpr:
+    loop_name = _new_loop_name("loop")
     if len(range_args) == 1:
         start = PyConstant(0)
         end = range_args[0]
@@ -909,13 +1014,13 @@ def _make_for_range_loop(
         step_expr = _expr_to_lean(step_val)
         start_expr = _expr_to_lean(start)
         end_expr = _expr_to_lean(end)
-        body = _stmts_to_lean_expr(body_stmts)
-        body = _replace_carried_assign(body, carried, "loop")
+        body = _loop_body(body_stmts, carried)
+        body = _replace_carried_assign(body, carried, loop_name)
         inc_expr = LeanBinOp(left=LeanIdent(target_name), op="+", right=step_expr)
         if carried:
-            body = _prepend_arg_to_loop(body, inc_expr)
+            body = _prepend_arg_to_loop(body, loop_name, inc_expr)
         else:
-            loop_call = LeanApp(func=LeanIdent("loop"), arg=inc_expr)
+            loop_call = LeanApp(func=LeanIdent(loop_name), arg=inc_expr)
             if isinstance(body, LeanUnit):
                 body = loop_call
             elif isinstance(body, LeanLet):
@@ -927,18 +1032,17 @@ def _make_for_range_loop(
         cond = LeanBinOp(left=LeanIdent(target_name), op="<", right=end_expr)
         body = LeanIf(cond=cond, then_expr=body, else_expr=result)
         all_carried = [target_name] + sorted(carried)
-        hole_type = LeanIdent("Nat") if USE_NAT else LeanHole()
-        loop_params = [LeanParam(name=v, type=hole_type) for v in all_carried]
+        loop_params = [LeanParam(name=v, type=_var_type(v)) for v in all_carried]
         init_args: list[LeanExpr] = [start_expr] + [
             LeanIdent(v) for v in sorted(carried)
         ]
-        loop_call_init: LeanExpr = LeanIdent("loop")
+        loop_call_init: LeanExpr = LeanIdent(loop_name)
         for a in init_args:
             loop_call_init = LeanApp(func=loop_call_init, arg=a)
         return LeanLet(
-            name="loop",
+            name=loop_name,
             params=loop_params,
-            type=hole_type,
+            type=_loop_result_type,
             value=body,
             body=loop_call_init,
             is_rec=True,
@@ -947,15 +1051,15 @@ def _make_for_range_loop(
     end_expr = _expr_to_lean(end)
     step_expr = _expr_to_lean(step)
 
-    body = _stmts_to_lean_expr(body_stmts)
-    body = _replace_carried_assign(body, carried, "loop")
+    body = _loop_body(body_stmts, carried)
+    body = _replace_carried_assign(body, carried, loop_name)
 
     inc_expr = LeanBinOp(left=LeanIdent(target_name), op="+", right=step_expr)
 
     if carried:
-        body = _prepend_arg_to_loop(body, inc_expr)
+        body = _prepend_arg_to_loop(body, loop_name, inc_expr)
     else:
-        loop_call = LeanApp(func=LeanIdent("loop"), arg=inc_expr)
+        loop_call = LeanApp(func=LeanIdent(loop_name), arg=inc_expr)
         if isinstance(body, LeanUnit):
             body = loop_call
         elif isinstance(body, LeanLet):
@@ -967,18 +1071,17 @@ def _make_for_range_loop(
     body = LeanIf(cond=cond, then_expr=body, else_expr=result)
 
     all_carried = [target_name] + sorted(carried)
-    hole_type = LeanIdent("Nat") if USE_NAT else LeanHole()
-    loop_params = [LeanParam(name=v, type=hole_type) for v in all_carried]
+    loop_params = [LeanParam(name=v, type=_var_type(v)) for v in all_carried]
     start_expr = _expr_to_lean(start)
     init_args = [start_expr] + [LeanIdent(v) for v in sorted(carried)]
-    loop_call_init: LeanExpr = LeanIdent("loop")
+    loop_call_init: LeanExpr = LeanIdent(loop_name)
     for a in init_args:
         loop_call_init = LeanApp(func=loop_call_init, arg=a)
 
     return LeanLet(
-        name="loop",
+        name=loop_name,
         params=loop_params,
-        type=hole_type,
+        type=_loop_result_type,
         value=body,
         body=loop_call_init,
         is_rec=True,
@@ -992,15 +1095,16 @@ def _make_for_list_loop(
     carried: set[str],
     result: LeanExpr,
 ) -> LeanExpr:
-    tail_name = "__xs_tail"
+    loop_name = _new_loop_name("loop")
+    tail_name = "__xs_tail" + loop_name.removeprefix("loop")
 
-    body = _stmts_to_lean_expr(body_stmts)
-    body = _replace_carried_assign(body, carried, "loop")
+    body = _loop_body(body_stmts, carried)
+    body = _replace_carried_assign(body, carried, loop_name)
 
     if carried:
-        body = _prepend_arg_to_loop(body, LeanIdent(tail_name))
+        body = _prepend_arg_to_loop(body, loop_name, LeanIdent(tail_name))
     else:
-        loop_call = LeanApp(func=LeanIdent("loop"), arg=LeanIdent(tail_name))
+        loop_call = LeanApp(func=LeanIdent(loop_name), arg=LeanIdent(tail_name))
         if isinstance(body, LeanUnit):
             body = loop_call
         elif isinstance(body, LeanLet):
@@ -1028,21 +1132,20 @@ def _make_for_list_loop(
         ],
     )
 
-    hole_type = LeanIdent("Nat") if USE_NAT else LeanHole()
-    list_type = LeanApp(func=LeanIdent("List"), arg=hole_type)
+    list_type = list_of(_var_type(target_name))
     loop_params = [LeanParam(name=tail_name, type=list_type)]
     for v in sorted(carried):
-        loop_params.append(LeanParam(name=v, type=hole_type))
+        loop_params.append(LeanParam(name=v, type=_var_type(v)))
 
     init_args = [iter_expr] + [LeanIdent(v) for v in sorted(carried)]
-    loop_call_init: LeanExpr = LeanIdent("loop")
+    loop_call_init: LeanExpr = LeanIdent(loop_name)
     for a in init_args:
         loop_call_init = LeanApp(func=loop_call_init, arg=a)
 
     return LeanLet(
-        name="loop",
+        name=loop_name,
         params=loop_params,
-        type=LeanHole(),
+        type=_loop_result_type,
         value=match,
         body=loop_call_init,
         is_rec=True,
@@ -1174,7 +1277,7 @@ def _expr_assign(node) -> LeanExpr:
     return LeanLet(
         name=_escape_name(target),
         params=[],
-        type=None,
+        type=_let_type(node.target, node.value),
         value=value,
         body=LeanUnit(),
     )
@@ -1183,13 +1286,9 @@ def _expr_assign(node) -> LeanExpr:
 def _expr_aug_assign(node: PyAugAssign) -> LeanExpr:
     target = _assign_target_name(node.target)
     op = _strip_aug_op(node.op)
-    target_expr = _expr_to_lean(node.target)
-    value = _expr_to_lean(node.value)
-    binop = LeanBinOp(left=target_expr, op=op, right=value)
+    value: LeanExpr = _arith(op, node.target, node.value)
     if isinstance(node.target, PySubscript):
-        value = _make_subscript_assign(node.target, binop)
-    else:
-        value = binop
+        value = _make_subscript_assign(node.target, value)
     return LeanLet(
         name=_escape_name(target), params=[], type=None, value=value, body=LeanUnit()
     )
@@ -1238,7 +1337,7 @@ def _find_carried_vars(
                 _collect_assigns(s)
             for s in stmt.orelse:
                 _collect_assigns(s)
-        elif isinstance(stmt, PyWhile):
+        elif isinstance(stmt, (PyFor, PyWhile)):
             for s in stmt.body:
                 _collect_assigns(s)
 
@@ -1278,8 +1377,8 @@ def _find_carried_vars(
                 _visit_refs(s)
             for s in stmt.orelse:
                 _visit_refs(s)
-        elif isinstance(stmt, PyWhile):
-            _scan_refs(stmt.test)
+        elif isinstance(stmt, (PyFor, PyWhile)):
+            _scan_refs(stmt.iter if isinstance(stmt, PyFor) else stmt.test)
             for s in stmt.body:
                 _visit_refs(s)
         elif isinstance(stmt, PyExprStmt):
@@ -1511,27 +1610,40 @@ def _replace_carried_assign(
             op=expr.op,
             right=_replace_carried_assign(expr.right, carried, loop_name, all_carried),
         )
+    if isinstance(expr, LeanMatch):
+        return LeanMatch(
+            expr=expr.expr,
+            arms=[
+                LeanMatchArm(
+                    pattern=arm.pattern,
+                    rhs=_replace_carried_assign(
+                        arm.rhs, carried, loop_name, all_carried
+                    ),
+                )
+                for arm in expr.arms
+            ],
+        )
     return expr
 
 
 def _expr_while_stmt(node: PyWhile) -> LeanExpr:
+    loop_name = _new_loop_name("while_loop")
     is_infinite = isinstance(node.test, PyConstant) and node.test.value is True
     carried = _find_carried_vars(node.body, node.test)
-    body = _stmts_to_lean_expr(node.body)
-    body = _replace_carried_assign(body, carried, "while_loop")
+    body = _loop_body(node.body, carried)
+    body = _replace_carried_assign(body, carried, loop_name)
     if not is_infinite:
         test = _to_bool(_expr_to_lean(node.test), node.test)
         body = LeanIf(cond=test, then_expr=body, else_expr=LeanUnit())
 
-    hole_type = LeanIdent("Nat") if USE_NAT else LeanHole()
-    loop_params = [LeanParam(name=v, type=hole_type) for v in sorted(carried)]
+    loop_params = [LeanParam(name=v, type=_var_type(v)) for v in sorted(carried)]
     init_args = [LeanIdent(v) for v in sorted(carried)]
 
     result: LeanExpr = LeanUnit()
     if len(init_args) == 1:
-        result = LeanApp(func=LeanIdent("while_loop"), arg=init_args[0])
+        result = LeanApp(func=LeanIdent(loop_name), arg=init_args[0])
     elif len(init_args) > 1:
-        result = LeanApp(func=LeanIdent("while_loop"), arg=init_args[0])
+        result = LeanApp(func=LeanIdent(loop_name), arg=init_args[0])
         for a in init_args[1:]:
             result = LeanApp(func=result, arg=a)
 
@@ -1539,9 +1651,9 @@ def _expr_while_stmt(node: PyWhile) -> LeanExpr:
         return body
 
     return LeanLet(
-        name="while_loop",
+        name=loop_name,
         params=loop_params,
-        type=hole_type,
+        type=_loop_result_type,
         value=body,
         body=result,
         is_rec=True,
@@ -1607,8 +1719,6 @@ def _expr_constant(node: PyConstant) -> LeanExpr:
 
 
 def _expr_binop(node: PyBinOp) -> LeanExpr:
-    left = _expr_to_lean(node.left)
-    right = _expr_to_lean(node.right)
     op_map = {
         "+": "+",
         "-": "-",
@@ -1631,12 +1741,12 @@ def _expr_binop(node: PyBinOp) -> LeanExpr:
         "<<": "<<<",
         ">>": ">>>",
     }
-    op_lean = op_map.get(node.op, node.op)
+    result = _arith(op_map.get(node.op, node.op), node.left, node.right)
     if node.op == "**" and (
         isinstance(node.right, PyConstant) and isinstance(node.right.value, float)
     ):
-        left = LeanTypeSpec(expr=left, type=LeanIdent("Float"))
-    return LeanBinOp(left=left, op=op_lean, right=right)
+        result.left = LeanTypeSpec(expr=result.left, type=LeanIdent("Float"))
+    return result
 
 
 def _expr_unary_op(node: PyUnaryOp) -> LeanExpr:
