@@ -3,6 +3,7 @@ import keyword
 
 from lp2.ast.lean4_ast import *
 from lp2.ast.python_ast import *
+from lp2.transpiler.lean_division import resolve_division
 
 
 class _Ctx:
@@ -55,6 +56,8 @@ _LEAN_TYPE_TO_PY = {
     "ℝ": PyName("float"),
     "ℂ": PyName("complex"),
     "Float": PyName("float"),
+    "Rat": PyName("float"),
+    "Real": PyName("float"),
     "Bool": PyName("bool"),
     "String": PyName("str"),
     "Char": PyName("str"),
@@ -105,6 +108,7 @@ def lean_to_py(node: LeanNode) -> PyNode:
     if isinstance(node, LeanModule):
         global _CTX
         _CTX = _Ctx()
+        resolve_division(node)
         _collect_module_names(node.body)
         body: list[PyStmt] = []
         for imp in node.imports:
@@ -147,7 +151,6 @@ _CMD_TO_STMT = {
         if n.expr
         else None
     ),
-
     LeanOpen: lambda n: PyImport(names=[f"{name}.*" for name in n.names]),
     LeanInstance: lambda n: _instance_to_stmt(n),
     LeanRaw: lambda n: PySkipTranspile(
@@ -232,7 +235,31 @@ def _fill_struct_name(value: LeanExpr | None, struct_name: str | None) -> None:
         value.struct_name = struct_name
 
 
+def _is_implicit_type(p: LeanParam) -> bool:
+    """True for ``{α : Type}``, but not for an implicit value like ``{n : Nat}``."""
+    typ = p.type
+    while isinstance(typ, LeanApp):
+        typ = typ.func
+    return not p.explicit and (
+        isinstance(typ, LeanSort)
+        or (isinstance(typ, LeanIdent) and typ.name in ("Type", "Sort"))
+    )
+
+
+_type_vars: set[str] = set()  # type parameters of the definition being translated
+
+
 def _def_to_func(node: LeanDef, in_class: bool = False) -> PyFunctionDef:
+    global _type_vars
+    outer_type_vars = _type_vars
+    _type_vars = {p.name for p in node.params if _is_implicit_type(p)}
+    try:
+        return _translate_def(node, in_class)
+    finally:
+        _type_vars = outer_type_vars
+
+
+def _translate_def(node: LeanDef, in_class: bool = False) -> PyFunctionDef:
     _CTX.locals = set()
     _binder_names(node, _CTX.locals)
     _CTX.local_types = {
@@ -241,8 +268,10 @@ def _def_to_func(node: LeanDef, in_class: bool = False) -> PyFunctionDef:
     _fill_struct_name(node.value, _head_name(node.return_type))
     name = _sanitize_identifier(node.name)
     py_args_raw = []
+    # Type arguments and instances are never passed at a call site
+    params = [p for p in node.params if not (p.is_inst or _is_implicit_type(p))]
 
-    for p in node.params:
+    for p in params:
         py_ann = _lean_type_to_py(p.type) if p.type else None
         py_default = _expr_to_py(p.default) if p.default else None
         py_args_raw.append((p.name, py_ann, py_default))
@@ -427,6 +456,28 @@ def _estmts_if(n: LeanIf) -> list[PyStmt]:
     return [PyIf(test=test, body=then_stmts, orelse=else_stmts)]
 
 
+def _is_structural_pattern(pat: LeanPattern) -> bool:
+    """True for list and tuple patterns, which Python can match directly."""
+    return isinstance(pat, LeanPatternCtor) and pat.name in (
+        "List.nil",
+        "List.cons",
+        "Prod.mk",
+    )
+
+
+def _split_list_pattern(
+    pat: LeanPattern,
+) -> tuple[list[LeanPattern], LeanPattern | None]:
+    """Split ``a :: b :: t`` into ``([a, b], t)``; the tail is None if closed."""
+    elts = []
+    while isinstance(pat, LeanPatternCtor) and pat.name == "List.cons":
+        head, pat = pat.patterns
+        elts.append(head)
+    if isinstance(pat, LeanPatternCtor) and pat.name == "List.nil":
+        return elts, None
+    return elts, pat
+
+
 def _estmts_match(n: LeanMatch) -> list[PyStmt]:
     subject = _expr_to_py(n.expr)
     cases = []
@@ -440,6 +491,11 @@ def _estmts_match(n: LeanMatch) -> list[PyStmt]:
         # patterns. Use guards for constructors parsed as LeanPatternIdent
         # or empty-arity LeanPatternCtor (except known Python constants).
         ctor_name = None
+        if _is_structural_pattern(pat):
+            cases.append(
+                PyMatchCase(pattern=_pattern_to_expr(pat), guard=None, body=body)
+            )
+            continue
         if isinstance(pat, LeanPatternCtor):
             ctor_name = _sanitize_identifier(pat.name)
         elif isinstance(pat, LeanPatternIdent):
@@ -787,12 +843,12 @@ def _expr_py_binop(n: LeanBinOp) -> PyExpr:
         return PyCall(func=PyName("bind"), args=[left, right], kwargs=[])
     if n.op == "|>":
         return PyCall(func=right, args=[left], kwargs=[])
-    py_op = _OP_MAP.get(n.op)
+    py_op = "/" if n.is_true_div else _OP_MAP.get(n.op)
     if py_op is not None:
         if py_op == "::":
             if isinstance(right, PyList):
                 return PyList(elts=[left] + right.elts)
-            return PyList(elts=[left, right])
+            return PyBinOp(left=PyList(elts=[left]), op="+", right=right)
         if py_op == "not_in":
             return PyCall(func=PyName("not_in"), args=[left, right], kwargs=[])
         if py_op in _PY_BINOPS:
@@ -832,6 +888,64 @@ def _expr_py_if(n: LeanIf) -> PyExpr:
     return PyIfExp(test=test, body=then_expr, orelse=else_expr)
 
 
+def _index(subject: PyExpr, i: int) -> PyExpr:
+    return PySubscript(value=subject, slice=PyConstant(i))
+
+
+def _subpatterns(pat: LeanPattern, subject: PyExpr) -> list[tuple[LeanPattern, PyExpr]]:
+    """Pair each part of a structural pattern with the expression it matches."""
+    if isinstance(pat, LeanPatternCtor) and pat.name == "Prod.mk":
+        return [(p, _index(subject, i)) for i, p in enumerate(pat.patterns)]
+    elts, tail = _split_list_pattern(pat)
+    parts = [(p, _index(subject, i)) for i, p in enumerate(elts)]
+    if tail is not None:
+        rest = PySlice(lower=PyConstant(len(elts)), upper=None, step=None)
+        parts.append((tail, PySubscript(value=subject, slice=rest)))
+    return parts
+
+
+def _pattern_test(pat: LeanPattern, subject: PyExpr) -> PyExpr | None:
+    """Condition for *subject* to match *pat*; None if it always does."""
+    if isinstance(pat, (LeanPatternIdent, LeanPatternWild)):
+        return None
+    if not _is_structural_pattern(pat):
+        value = _pattern_to_expr(pat)
+        return PyBinOp(left=subject, op="==", right=value)
+    test: PyExpr | None = None
+    if pat.name != "Prod.mk":
+        elts, tail = _split_list_pattern(pat)
+        test = PyBinOp(
+            left=PyCall(func=PyName("len"), args=[subject], kwargs=[]),
+            op="==" if tail is None else ">=",
+            right=PyConstant(len(elts)),
+        )
+    for sub, value in _subpatterns(pat, subject):
+        sub_test = _pattern_test(sub, value)
+        if sub_test is not None:
+            test = PyBinOp(left=test, op="and", right=sub_test) if test else sub_test
+    return test
+
+
+def _bind_pattern(pat: LeanPattern, subject: PyExpr, body: PyExpr) -> PyExpr:
+    """Give *body* the names bound by *pat*, by applying a lambda."""
+    names: list[str] = []
+    values: list[PyExpr] = []
+
+    def collect(p: LeanPattern, value: PyExpr) -> None:
+        if isinstance(p, LeanPatternIdent):
+            names.append(_sanitize_identifier(p.name))
+            values.append(value)
+        elif _is_structural_pattern(p):
+            for sub, sub_value in _subpatterns(p, value):
+                collect(sub, sub_value)
+
+    collect(pat, subject)
+    if not names:
+        return body
+    func = PyLambda(args=[(name, None) for name in names], body=body)
+    return PyCall(func=func, args=values, kwargs=[])
+
+
 def _expr_py_match(n: LeanMatch) -> PyExpr:
     """Convert a LeanMatch used as a sub-expression into a ternary chain."""
     subject = _expr_to_py(n.expr)
@@ -839,11 +953,17 @@ def _expr_py_match(n: LeanMatch) -> PyExpr:
         return PyConstant(None)
     # Start with the last arm as the default value
     result: PyExpr = _expr_to_py(n.arms[-1].rhs)
+    if _is_structural_pattern(n.arms[-1].pattern):
+        result = _bind_pattern(n.arms[-1].pattern, subject, result)
     for arm in reversed(n.arms[:-1]):
         pat = arm.pattern
         body = _expr_to_py(arm.rhs)
         if isinstance(pat, LeanPatternWild):
             result = body
+        elif _is_structural_pattern(pat):
+            test = _pattern_test(pat, subject)
+            body = _bind_pattern(pat, subject, body)
+            result = PyIfExp(test=test, body=body, orelse=result) if test else body
         elif isinstance(pat, LeanPatternNum):
             cond: PyExpr = PyCompare(
                 left=subject, ops=["=="], comparators=[PyConstant(pat.value)]
@@ -936,6 +1056,14 @@ def _pattern_to_expr(node: LeanPattern) -> PyExpr:
     elif isinstance(node, LeanPatternNum):
         return PyConstant(value=node.value)
     elif isinstance(node, LeanPatternCtor):
+        if node.name == "Prod.mk":
+            return PyTuple(elts=[_pattern_to_expr(p) for p in node.patterns])
+        if _is_structural_pattern(node):
+            pats, tail = _split_list_pattern(node)
+            elts = [_pattern_to_expr(p) for p in pats]
+            if tail is not None:
+                elts.append(PyStarred(value=_pattern_to_expr(tail)))
+            return PyList(elts=elts)
         name = _sanitize_identifier(node.name)
         if name == "none":
             return PyName("None")
@@ -957,6 +1085,8 @@ def _pattern_to_expr(node: LeanPattern) -> PyExpr:
 def _type_py_ident(n: LeanIdent) -> PyExpr:
     if n.name in _LEAN_TYPE_TO_PY:
         return _LEAN_TYPE_TO_PY[n.name]
+    if n.name in _type_vars:
+        return PyName("Any")
     return PyName(id=_sanitize_identifier(n.name))
 
 

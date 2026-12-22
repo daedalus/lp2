@@ -68,6 +68,11 @@ def _escape_name(name: str) -> str:
     return _NAME_ESCAPE.get(name, name)
 
 
+_ELEM = LeanIdent("α")
+_ELEM_LIST = LeanApp(func=LeanIdent("List"), arg=_ELEM)
+_ELEM_PARAM = LeanParam(name="α", type=LeanIdent("Type"), explicit=False)
+
+
 def _make_get_helper() -> LeanDef:
     get_body = LeanMatch(
         expr=LeanIdent("xs"),
@@ -91,22 +96,25 @@ def _make_get_helper() -> LeanDef:
             ),
             LeanMatchArm(
                 pattern=LeanPatternCtor(name="List.nil", patterns=[]),
-                rhs=LeanNum(0),
+                rhs=LeanIdent("default"),
             ),
         ],
     )
-    elem_type = LeanIdent("Nat") if USE_NAT else LeanIdent("Int")
     return LeanDef(
         name="get",
         is_partial=True,
         params=[
+            _ELEM_PARAM,
             LeanParam(
-                name="xs",
-                type=LeanApp(func=LeanIdent("List"), arg=elem_type),
+                name="_",
+                type=LeanApp(func=LeanIdent("Inhabited"), arg=_ELEM),
+                explicit=False,
+                is_inst=True,
             ),
+            LeanParam(name="xs", type=_ELEM_LIST),
             LeanParam(name="i", type=LeanIdent("Nat")),
         ],
-        return_type=elem_type,
+        return_type=_ELEM,
         value=get_body,
     )
 
@@ -212,19 +220,16 @@ def _make_set_helper() -> LeanDef:
             ),
         ],
     )
-    elem_type = LeanIdent("Nat") if USE_NAT else LeanIdent("Int")
     return LeanDef(
         name="set",
         is_partial=True,
         params=[
-            LeanParam(
-                name="xs",
-                type=LeanApp(func=LeanIdent("List"), arg=elem_type),
-            ),
+            _ELEM_PARAM,
+            LeanParam(name="xs", type=_ELEM_LIST),
             LeanParam(name="i", type=LeanIdent("Nat")),
-            LeanParam(name="x", type=elem_type),
+            LeanParam(name="x", type=_ELEM),
         ],
-        return_type=LeanApp(func=LeanIdent("List"), arg=elem_type),
+        return_type=_ELEM_LIST,
         value=set_body,
     )
 
@@ -235,6 +240,8 @@ _uses_popcount: bool = False
 _imported_modules: dict[str, object] = {}
 _generated_helpers: list[LeanCommand] = []
 _transpiling_helper: bool = False
+_bool_funcs: set[str] = set()  # functions annotated `-> bool`
+_bool_names: set[str] = set()  # bool variables of the function being translated
 
 
 def _expr_list(node: PyList) -> LeanExpr:
@@ -257,7 +264,9 @@ def py_to_lean(node: PyNode) -> LeanNode:
         _uses_popcount, \
         _imported_modules, \
         _generated_helpers, \
-        _transpiling_helper
+        _transpiling_helper, \
+        _bool_funcs, \
+        _bool_names
     _uses_subscript = False
     _uses_list = False
     _uses_set = False
@@ -265,7 +274,14 @@ def py_to_lean(node: PyNode) -> LeanNode:
     _imported_modules = {}
     _generated_helpers = []
     _transpiling_helper = False
+    _bool_names = set()
+    _bool_funcs = set()
     if isinstance(node, PyModule):
+        _bool_funcs = {
+            s.name
+            for s in node.body
+            if isinstance(s, PyFunctionDef) and _is_bool_type(s.return_type)
+        }
         body = []
         for stmt in node.body:
             lean_cmd = _stmt_to_lean_cmd(stmt)
@@ -397,7 +413,63 @@ def _transform_generator_body(body: list[PyStmt]) -> list[PyStmt]:
     return new_body
 
 
+def _is_bool_type(annotation: PyExpr | None) -> bool:
+    return isinstance(annotation, PyName) and annotation.id == "bool"
+
+
+def _is_bool_expr(node: PyExpr | None) -> bool:
+    """True if *node* certainly evaluates to a ``bool``."""
+    if isinstance(node, PyConstant):
+        return isinstance(node.value, bool)
+    if isinstance(node, PyName):
+        return node.id in _bool_names
+    if isinstance(node, PyCall):
+        return isinstance(node.func, PyName) and node.func.id in _bool_funcs
+    if isinstance(node, PyIfExp):
+        return _is_bool_expr(node.body) and _is_bool_expr(node.orelse)
+    if isinstance(node, PyBoolOp):
+        return all(_is_bool_expr(v) for v in node.values)
+    if isinstance(node, PyUnaryOp):
+        return node.op == "not"
+    return isinstance(node, PyCompare)
+
+
+def _collect_bool_names(node: PyFunctionDef) -> set[str]:
+    """Parameters and local variables of *node* that only ever hold a ``bool``."""
+    names = {arg for arg, annotation, _ in node.args if _is_bool_type(annotation)}
+    assigned: dict[str, bool] = {}
+
+    def walk(stmts: list[PyStmt]) -> None:
+        for s in stmts:
+            target = getattr(s, "target", None)
+            if isinstance(target, PyName):
+                is_bool = (
+                    _is_bool_type(s.annotation)
+                    if isinstance(s, PyAnnAssign)
+                    else isinstance(s, PyAssign) and _is_bool_expr(s.value)
+                )
+                assigned[target.id] = assigned.get(target.id, True) and is_bool
+            for block in ("body", "orelse"):
+                nested = getattr(s, block, None)
+                if isinstance(nested, list):
+                    walk(nested)
+
+    walk(node.body)
+    names |= {name for name, is_bool in assigned.items() if is_bool}
+    return names - {name for name, is_bool in assigned.items() if not is_bool}
+
+
 def _func_to_lean(node: PyFunctionDef) -> LeanDef:
+    global _bool_names
+    outer_bool_names = _bool_names
+    _bool_names = _collect_bool_names(node)
+    try:
+        return _translate_func(node)
+    finally:
+        _bool_names = outer_bool_names
+
+
+def _translate_func(node: PyFunctionDef) -> LeanDef:
     name = _escape_name(node.name)
     params = []
     for arg_name, annotation, default in node.args:
@@ -540,13 +612,13 @@ def _to_bool(expr: LeanExpr, py_cond: PyExpr | None = None) -> LeanExpr:
     # If we have the original Python node, skip wrapping for:
     #   - comparisons (a > b, x == y …)
     #   - boolean ops (a and b, not c …)
-    #   - bool constants (True / False)
+    #   - bool constants, variables, and calls to `-> bool` functions
     if py_cond is not None and isinstance(
         py_cond,
         (PyCompare, PyBoolOp, PyUnaryOp),
     ):
         return expr
-    if isinstance(py_cond, PyConstant) and isinstance(py_cond.value, bool):
+    if _is_bool_expr(py_cond):
         return expr
 
     return LeanBinOp(left=expr, op="≠", right=LeanNum(0))
