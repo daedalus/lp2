@@ -21,13 +21,7 @@ def py_to_lean(source: str) -> str:
     Raises:
         SyntaxError: If the Python source is invalid.
     """
-    from lp2.codegen.lean4_codegen import generate_lean
-    from lp2.parser.python_parser import parse_python
-    from lp2.transpiler.python_to_lean4 import py_to_lean as _transform
-
-    py_ast = parse_python(source)
-    lean_ast = _transform(py_ast)
-    return generate_lean(lean_ast)
+    return convert_str(source, "py2lean")
 
 
 def lean_to_py(source: str, strict: bool = False) -> str:

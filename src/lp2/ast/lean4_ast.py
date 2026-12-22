@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass
@@ -47,6 +47,7 @@ class LeanDef(LeanCommand):
     is_partial: bool = False
     termination_by: LeanExpr | None = None
     decreasing_by: str | None = None
+    is_private: bool = False
 
 
 @dataclass
@@ -71,12 +72,14 @@ class LeanInductive(LeanCommand):
     params: list[LeanParam]
     type: LeanExpr
     constructors: list[LeanConstructor]
+    deriving: list[str] = field(default_factory=list)
 
 
 @dataclass
 class LeanConstructor(LeanNode):
     name: str
     fields: list[LeanParam]
+    type: LeanExpr | None = None
 
 
 @dataclass
@@ -85,6 +88,7 @@ class LeanStructure(LeanCommand):
     params: list[LeanParam]
     extends: list[LeanExpr]
     fields: list[LeanParam]
+    deriving: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -93,6 +97,7 @@ class LeanClass(LeanCommand):
     params: list[LeanParam]
     extends: list[LeanExpr]
     fields: list[LeanParam]
+    deriving: list[str] = field(default_factory=list)
 
 
 @dataclass

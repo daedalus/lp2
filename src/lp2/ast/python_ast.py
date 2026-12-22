@@ -377,7 +377,20 @@ class PyMatchOr(PyExpr):
 
 
 @dataclass
+class PyMatchSequence(PyExpr):
+    """Sequence pattern: ``case [x, *xs]:`` or, with is_tuple, ``case (x, y):``."""
+
+    patterns: list[PyExpr]
+    is_tuple: bool
+
+
+@dataclass
 class PyRaw(PyStmt):
     """Module-level Python source, emitted as it is."""
 
     text: str
+
+
+@dataclass
+class PyComment(PyStmt):
+    lines: list[str]

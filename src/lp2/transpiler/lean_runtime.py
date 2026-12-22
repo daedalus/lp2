@@ -8,6 +8,7 @@ self-contained. Names the module defines itself are left alone.
 ``Option`` values are ``None`` or the bare value.
 """
 
+import ast
 from collections.abc import Iterator
 
 from lp2.ast.python_ast import *
@@ -161,6 +162,25 @@ def _namespace(name: str, members: list[str]) -> str:
             value = f"staticmethod({value})"
         lines.append(f"    {member} = {value}")
     return "\n".join(lines)
+
+
+def is_runtime_definition(node: ast.stmt) -> bool:
+    """True for a definition that `runtime_prelude` wrote and nobody changed."""
+    if isinstance(node, ast.FunctionDef):
+        source = _function(node.name)
+    elif isinstance(node, ast.ClassDef) and node.name in _NAMESPACES:
+        names = [t.id for s in node.body for t in _targets(s)]
+        if any(n not in _NAMESPACES[node.name] for n in names):
+            return False
+        source = _namespace(node.name, names)
+    else:
+        return False
+    return source is not None and ast.unparse(ast.parse(source)) == ast.unparse(node)
+
+
+def _targets(node: ast.stmt) -> list[ast.Name]:
+    targets = node.targets if isinstance(node, ast.Assign) else []
+    return [t for t in targets if isinstance(t, ast.Name)]
 
 
 def runtime_prelude(body: list[PyStmt]) -> list[PyStmt]:

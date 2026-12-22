@@ -624,6 +624,12 @@ def _convert_pattern(node: py_ast.pattern) -> PyExpr:
     elif isinstance(node, py_ast.MatchOr):
         patterns = [_convert_pattern(p) for p in node.patterns]
         return PyMatchOr(patterns=patterns)
+    elif isinstance(node, py_ast.MatchSequence):
+        text = py_ast.get_source_segment(_RAW_SOURCE, node) or ""
+        patterns = [_convert_pattern(p) for p in node.patterns]
+        return PyMatchSequence(patterns=patterns, is_tuple=not text.startswith("["))
+    elif isinstance(node, py_ast.MatchStar):
+        return PyStarred(value=PyName(id=node.name or "_"))
     raise ValueError(f"Unknown pattern: {type(node).__name__}")
 
 

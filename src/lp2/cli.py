@@ -6,6 +6,7 @@ from lp2.codegen.python_codegen import generate_python
 from lp2.parser.lean_parser import LeanParser
 from lp2.parser.python_parser import parse_python
 from lp2.transpiler.lean4_to_python import lean_to_py
+from lp2.transpiler.marked_python_to_lean import is_marked, marked_python_to_lean
 from lp2.transpiler.python_to_lean4 import py_to_lean
 
 
@@ -24,6 +25,8 @@ def convert_file(path: str, direction: str) -> str:
 
 
 def convert_py_to_lean(source: str) -> str:
+    if is_marked(source):
+        return marked_python_to_lean(source)
     py_ast = parse_python(source)
     lean_ast = py_to_lean(py_ast)
     return generate_lean(lean_ast)

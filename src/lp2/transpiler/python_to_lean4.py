@@ -630,21 +630,41 @@ def _call_to_lean_print(node: PyCall) -> LeanExpr:
     return LeanIdent("IO.println")
 
 
+def _sequence_pattern(node: PyMatchSequence) -> LeanPattern:
+    """`[x, *xs]` is `x :: xs`; `(x, y)` stays a tuple."""
+    stars = [isinstance(p, PyStarred) for p in node.patterns]
+    if any(stars[:-1]):
+        raise ValueError("Unknown pattern: `*` before the end of a list")
+    if node.is_tuple and not any(stars):
+        return LeanPatternCtor("Prod.mk", [_py_pat_to_lean(p) for p in node.patterns])
+    patterns = list(node.patterns)
+    result: LeanPattern = LeanPatternCtor("List.nil", [])
+    if any(stars):
+        result = _py_pat_to_lean(patterns.pop().value)
+    for p in reversed(patterns):
+        result = LeanPatternCtor("List.cons", [_py_pat_to_lean(p), result])
+    return result
+
+
 def _py_pat_to_lean(node: PyExpr) -> LeanPattern:
     if isinstance(node, PyName):
         if node.id == "_":
             return LeanPatternWild()
         return LeanPatternIdent(name=_escape_name(node.id))
     elif isinstance(node, PyConstant):
-        if isinstance(node.value, int):
-            return LeanPatternNum(value=node.value)
-        elif isinstance(node.value, bool):
+        if isinstance(node.value, bool):
             return LeanPatternCtor(name="true" if node.value else "false", patterns=[])
+        elif isinstance(node.value, int):
+            return LeanPatternNum(value=node.value)
+        elif isinstance(node.value, str):
+            return LeanPatternLit(value=node.value)
         elif node.value is None:
             return LeanPatternCtor(name="none", patterns=[])
         return LeanPatternIdent(name=repr(node.value))
     elif isinstance(node, PyMatchOr):
         return LeanPatternOr(patterns=[_py_pat_to_lean(p) for p in node.patterns])
+    elif isinstance(node, PyMatchSequence):
+        return _sequence_pattern(node)
     return LeanPatternWild()
 
 
@@ -1047,7 +1067,21 @@ def _fold_for(s: PyFor, result: LeanExpr) -> LeanExpr:
         )
 
 
+def _fold_function(node: PyFunctionDef, rest: LeanExpr) -> LeanExpr:
+    """A function defined inside another one."""
+    inner = _func_to_lean(node)
+    return LeanLet(
+        name=inner.name,
+        params=inner.params,
+        type=inner.return_type if node.return_type else None,
+        value=inner.value,
+        body=rest,
+        is_rec=_is_recursive(inner.name, inner.value) or inner.is_partial,
+    )
+
+
 _STMT_FOLD = {
+    PyFunctionDef: _fold_function,
     PyAnnAssign: _fold_assign_like,
     PyAssign: _fold_assign_like,
     PyAugAssign: _fold_aug_assign,
@@ -1100,13 +1134,35 @@ def _expr_for_stmt(node: PyFor) -> LeanExpr:
     return _fold_for(node, LeanUnit())
 
 
+def _matches_everything(pat: LeanPattern) -> bool:
+    if isinstance(pat, LeanPatternCtor) and pat.name == "Prod.mk":
+        return all(_matches_everything(p) for p in pat.patterns)
+    return isinstance(pat, (LeanPatternWild, LeanPatternIdent))
+
+
 def _expr_match_stmt(node: PyMatch) -> LeanExpr:
     subject = _expr_to_lean(node.subject)
     arms = []
-    for case in node.cases:
+    for i, case in enumerate(node.cases):
         pat = _py_pat_to_lean(case.pattern)
+        if any(arm.pattern == pat for arm in arms):
+            continue  # reached only through the condition of the earlier arm
         rhs = _stmts_to_lean_expr(case.body) if case.body else LeanUnit()
+        if case.guard is not None:
+            # Lean has no guards: if the condition fails, match the other cases
+            later = node.cases[i + 1 :]
+            if not later:
+                raise ValueError("the last case has a condition, so none may match")
+            # unreachable here, but Lean wants every value covered
+            rest = [c for c in node.cases[:i] if c.guard is None] + later
+            rhs = LeanIf(
+                cond=_to_bool(_expr_to_lean(case.guard), case.guard),
+                then_expr=rhs,
+                else_expr=_expr_match_stmt(PyMatch(node.subject, rest)),
+            )
         arms.append(LeanMatchArm(pattern=pat, rhs=rhs))
+        if case.guard is not None and _matches_everything(pat):
+            break
     return LeanMatch(expr=subject, arms=arms)
 
 
@@ -1594,7 +1650,7 @@ def _expr_binop(node: PyBinOp) -> LeanExpr:
 def _expr_unary_op(node: PyUnaryOp) -> LeanExpr:
     operand = _expr_to_lean(node.operand)
     if node.op == "-":
-        return LeanApp(func=LeanIdent("neg"), arg=operand)
+        return LeanUnaryOp(op="-", operand=operand)
     elif node.op == "not":
         return LeanApp(func=LeanIdent("not"), arg=operand)
     return LeanApp(func=LeanIdent(node.op), arg=operand)

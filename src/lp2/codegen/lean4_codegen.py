@@ -1,4 +1,5 @@
 from lp2.ast.lean4_ast import *
+from lp2.codegen.lean_printer import ends_open, print_pattern
 
 
 def generate_lean(node: LeanNode) -> str:
@@ -375,9 +376,16 @@ def _gen_expr_Proj(node: LeanExpr, parent_prec: int = 0) -> str:
     return f"{_gen_expr(node.expr)}.{node.field}"
 
 
+def _gen_arm_value(arm: LeanMatchArm, node: LeanMatch) -> str:
+    """Without parentheses, a `match` in an arm would take the arms after it."""
+    value = _gen_expr(arm.rhs)
+    return f"({value})" if ends_open(arm.rhs) and arm is not node.arms[-1] else value
+
+
 def _gen_expr_Match(node: LeanExpr, parent_prec: int = 0) -> str:
     arms = "\n    ".join(
-        f"| {_gen_pattern(arm.pattern)} => {_gen_expr(arm.rhs)}" for arm in node.arms
+        f"| {_gen_pattern(arm.pattern)} => {_gen_arm_value(arm, node)}"
+        for arm in node.arms
     )
     return f"match {_gen_expr(node.expr)} with\n    {arms}"
 
@@ -523,10 +531,8 @@ def _gen_pattern(node: LeanPattern) -> str:
         return str(node.value)
     elif isinstance(node, LeanPatternOr):
         return " | ".join(_gen_pattern(p) for p in node.patterns)
-    elif isinstance(node, LeanPatternCtor):
-        if node.patterns:
-            return f"{node.name} {' '.join(_gen_pattern(p) for p in node.patterns)}"
-        return node.name
+    elif isinstance(node, (LeanPatternCtor, LeanPatternLit)):
+        return print_pattern(node)
     elif isinstance(node, LeanPatternStruct):
         fields = ", ".join(f"{n} := {_gen_pattern(p)}" for n, p in node.fields)
         return f"{node.name} {{ {fields} }}"

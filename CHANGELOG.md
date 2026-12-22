@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `variable`s, `match` on several values, `some`/`n + 1` patterns, `·` functions,
   partial application, `|>.`, `<|`, `xs[i]?` and bounded quantifiers
 - The Lean library functions that generated Python uses are defined in the output
+- Lean → Python → Lean: generated Python records Lean signatures in `# lean:`
+  comments, from which `py2lean` restores definitions and theorem statements
+- Python → Lean: list and tuple patterns, conditions on a `case`, nested functions
 
 ### Changed
 - Generated theorems take named hypotheses into account
@@ -21,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Precedence of `↔`, `<|`, `|>`, `¬`, unary `-`, `^` and the bitwise operators
 - Missing parentheses around comparisons in generated Python
 - `private` declarations lost lines indented less than the keyword
+- Python → Lean dropped nested functions and `case` conditions without a warning,
+  wrote `-x` as `neg x`, and read `case True` as a number
+- A `match` inside an arm of another `match` took the arms after it
+- `∧`, `∨` and `×` were read as `&&`, `||` and `*`
 
 ## [0.1.0] - 2026-05-24
 

@@ -222,7 +222,7 @@ class LeanLexer:
         "∧": "AMPAMP",
         "∨": "PIPEPIPE",
         "¬": "BANG",
-        "×": "STAR",
+        "×": "TIMES",
         "≡": "DEQ",
         "↦": "RARROW",
         "∈": "ELEM",

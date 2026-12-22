@@ -10,6 +10,7 @@ PRECEDENCE = {
     "COLON": 2,
     "PIPEPIPE": 2,
     "AMPAMP": 3,
+    "TIMES": 3,
     "AMP": 3,
     "EQ": 4,
     "DEQ": 4,
@@ -47,6 +48,7 @@ BINARY_OPS = {
     "PLUS": "+",
     "MINUS": "-",
     "STAR": "*",
+    "TIMES": "×",
     "SLASH": "/",
     "PERCENT": "%",
     "EQ": "=",
@@ -252,7 +254,19 @@ class LeanParser:
             self._stop_col = saved
         if local and isinstance(cmd, LeanInstance):
             cmd.is_local = True
+        modifiers = self.tokens[start : start + self._modifier_count(start)]
+        if isinstance(cmd, LeanDef):
+            cmd.is_private = any(t.kind == "PRIVATE" for t in modifiers)
         return cmd
+
+    def _modifier_count(self, start: int) -> int:
+        """The number of tokens in the attributes and modifiers at *start*."""
+        save = self.pos
+        self.pos = start
+        self._skip_attributes_and_visibility()
+        count = self.pos - start
+        self.pos = save
+        return count
 
     def _at_command_boundary(self, cmd_col: int) -> bool:
         tok = self._peek()
@@ -474,18 +488,25 @@ class LeanParser:
             ctor_fields = []
             while self._peek().kind in ("LPAREN", "LBRACE", "LBRACK"):
                 ctor_fields.extend(self._parse_binders())
-            if self._maybe("COLON"):
-                self._parse_expr()  # constructor type, e.g. `: Nat → T`
-            constructors.append(LeanConstructor(name=ctor_name, fields=ctor_fields))
+            ctor_type = self._parse_expr() if self._maybe("COLON") else None
+            constructors.append(LeanConstructor(ctor_name, ctor_fields, ctor_type))
             self._maybe("PIPE")
-        if self._peek().value == "deriving":
-            self._advance()
-            self._parse_dotted_name()
-            while self._maybe("COMMA"):
-                self._parse_dotted_name()
         return LeanInductive(
-            name=name, params=params, type=typ, constructors=constructors
+            name=name,
+            params=params,
+            type=typ,
+            constructors=constructors,
+            deriving=self._parse_deriving(),
         )
+
+    def _parse_deriving(self) -> list[str]:
+        if self._peek().value != "deriving":
+            return []
+        self._advance()
+        names = [self._parse_dotted_name()]
+        while self._maybe("COMMA"):
+            names.append(self._parse_dotted_name())
+        return names
 
     def _parse_structure_header(self, kw: str):
         self._expect(kw)
@@ -541,20 +562,17 @@ class LeanParser:
                 raise SyntaxError(f"Malformed structure field {names[0]!r}")
             for n in names:
                 fields.append(LeanParam(name=n, type=typ, default=default))
-        if self._peek().value == "deriving":
-            self._advance()
-            self._parse_dotted_name()
-            while self._maybe("COMMA"):
-                self._parse_dotted_name()
         return fields
 
     def _parse_structure(self) -> LeanStructure:
         name, params, extends, fields = self._parse_structure_header("STRUCTURE")
-        return LeanStructure(name=name, params=params, extends=extends, fields=fields)
+        deriving = self._parse_deriving()
+        return LeanStructure(name, params, extends, fields, deriving)
 
     def _parse_class(self) -> LeanClass:
         name, params, extends, fields = self._parse_structure_header("CLASS")
-        return LeanClass(name=name, params=params, extends=extends, fields=fields)
+        deriving = self._parse_deriving()
+        return LeanClass(name, params, extends, fields, deriving)
 
     def _parse_instance(self) -> LeanInstance:
         self._expect("INSTANCE")
@@ -768,7 +786,7 @@ class LeanParser:
     def _handle_binop(self, lhs: LeanExpr, prec: int, op: str) -> LeanExpr:
         # Left-associative by default: RHS must be at least prec + 1
         # Right-assoc operators (→, ::, ^, <|) pass prec directly so A→B→C = A→(B→C)
-        rhs_prec = prec if op in ("→", "::", "^", "<|") else prec + 1
+        rhs_prec = prec if op in ("→", "::", "^", "<|", "×", "∧", "∨") else prec + 1
         rhs = self._parse_expr(rhs_prec)
         if op == "→":
             return LeanTypeArrow(from_type=lhs, to_type=rhs)
@@ -789,9 +807,10 @@ class LeanParser:
             "noncomputable",
             "unsafe",
             "end",
+            "deriving",
         ):
             return False
-        return self._is_command_start()
+        return tok.value == "deriving" or self._is_command_start()
 
     def _parse_expr_until(self, stop_kinds: set[str]) -> LeanExpr:
         if self._peek().kind in stop_kinds:
@@ -855,7 +874,8 @@ class LeanParser:
             tok = self._peek()
             kind = tok.kind
             if kind in BINARY_OPS and PRECEDENCE.get(kind, 0) >= min_prec:
-                op = tok.value if kind == "PIPEOP" else BINARY_OPS[kind]
+                keeps_symbol = kind == "PIPEOP" or tok.value in ("∧", "∨")
+                op = tok.value if keeps_symbol else BINARY_OPS[kind]
                 prec = PRECEDENCE[kind]
                 self._advance()
                 if op == "|>" and self._peek().kind == "DOT":
