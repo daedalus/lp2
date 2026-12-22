@@ -31,7 +31,12 @@ from lp2.transpiler.lean4_to_python import (
     is_proposition,
     quantified_in,
 )
-from lp2.transpiler.lean_runtime import ALIAS, UNSUPPORTED, is_runtime_definition
+from lp2.transpiler.lean_runtime import (
+    ALIAS,
+    DEFAULT,
+    UNSUPPORTED,
+    is_runtime_definition,
+)
 from lp2.transpiler.python_to_lean4 import py_to_lean
 
 _MARK = f"# {MARKER} "
@@ -556,6 +561,8 @@ class _Inverse:
             return self._apply(func, args)
         if isinstance(e.func, ast.Name) and self.scope.function(e.func.id) is None:
             name = e.func.id
+            if name == DEFAULT:
+                return LeanIdent("default")
             if name == UNSUPPORTED:
                 raise UntranslatableError(
                     e, f"{ast.unparse(e.args[0])}, lost in Python"

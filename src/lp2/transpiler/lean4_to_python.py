@@ -17,6 +17,7 @@ from lp2.codegen.lean_printer import (
 from lp2.transpiler.lean_division import resolve_division
 from lp2.transpiler.lean_runtime import (
     ALIAS,
+    DEFAULT,
     UNSUPPORTED,
     is_library_method,
     runtime_prelude,
@@ -994,6 +995,8 @@ def _expr_py_ident(n: LeanIdent) -> PyExpr:
         return PyConstant(False)
     if n.name in ("True", "False"):
         return PyConstant(n.name == "True")
+    if n.name == "default":
+        return PyCall(func=PyName(DEFAULT), args=[], kwargs=[])
     if n.name in _IDENTITY:
         return PyLambda(args=[("x", None)], body=PyName("x"))
     return PyName(id=_sanitize_identifier(n.name))

@@ -159,9 +159,8 @@ partial def factorial (n : Int) : Int :=
 
 Python's `+` on lists means **concatenation**. Lean 4.30.0-rc2 defines `Add (List α)`
 as element-wise addition (`zipWith`). The transpiler emits a `local instance`
-that overrides `Add (List Int)` to use `List.append`, so `+` on `List Int`
-concatenates as expected. This only covers `List Int` — other list types (e.g.,
-`List Float`, `List String`) remain element-wise.
+that makes `Add (List α)` use `List.append`, so `+` concatenates lists of any
+element type.
 
 ### List mutation is silently dropped
 

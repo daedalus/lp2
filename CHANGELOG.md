@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Untranslatable expressions raise `NotImplementedError` when they are evaluated
 
 ### Fixed
+- Python → Lean: loop variables and loop results get their inferred types instead
+  of `Nat`, integers are converted in arithmetic with floats, `+` concatenates
+  lists of any type, and nested or consecutive loops have distinct names
+- Lean → Python: `default` raises `IndexError` instead of `NameError`
 - Precedence of `↔`, `<|`, `|>`, `¬`, unary `-`, `^` and the bitwise operators
 - Missing parentheses around comparisons in generated Python
 - `private` declarations lost lines indented less than the keyword
