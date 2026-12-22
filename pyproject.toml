@@ -63,6 +63,7 @@ ignore = ["E501", "F405", "F403"]
 "lean4_codegen.py" = ["ARG001", "N802"]
 "python_codegen.py" = ["ARG001", "N802", "ANN001", "ANN202"]
 "python_parser.py" = ["ARG001", "N802"]
+"marked_python_to_lean.py" = ["N802"]
 "python_to_lean4.py" = ["ANN001", "ARG001"]
 "lean_parser.py" = ["ANN202", "ANN204", "F841"]
 "lean_lexer.py" = ["ANN204", "ARG002"]
@@ -92,13 +93,30 @@ output-format = "text"
 strictness = "medium"
 test-warnings = false
 
-[tool.prospector.tools]
-ruff = true
-mypy = true
-pylint = true
-pyflakes = false
-pycodestyle = false
-mccabe = true
+[tool.prospector.ruff]
+run = true
+
+[tool.prospector.mypy]
+run = true
+
+[tool.prospector.pyflakes]
+run = false  # ruff has the same checks, and the exceptions for star imports
+
+[tool.prospector.pycodestyle]
+run = false
+
+# The limits are what the largest functions need today: lower them, not raise them
+[tool.prospector.mccabe]
+run = true
+options = { max-complexity = 30 }
+
+[tool.prospector.pylint]
+run = true
+disable = [
+    "unused-wildcard-import",  # AST modules are imported with `*`, see AGENTS.md
+    "unused-argument",         # handlers share a signature; ruff's ARG checks the rest
+]
+options = { max-locals = 22, max-branches = 22, max-statements = 61, max-bool-expr = 9 }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

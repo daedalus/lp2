@@ -6,6 +6,14 @@ from typing import Any
 
 from lp2.ast.lean4_ast import *
 from lp2.ast.python_ast import *
+from lp2.codegen.lean_printer import (
+    print_binder,
+    print_expr,
+    print_inductive,
+    print_instance_head,
+    print_signature,
+    print_structure,
+)
 from lp2.transpiler.lean_division import resolve_division
 from lp2.transpiler.lean_runtime import (
     ALIAS,
@@ -106,6 +114,84 @@ _LEAN_TYPE_TO_PY = {
 }
 
 
+# Starts a comment with Lean source that Python cannot express, such as the
+# types of a definition. `marked_python_to_lean` reads it back.
+MARKER = "lean:"
+
+
+def _marker(lines: list[str]) -> list[PyStmt]:
+    return [PyComment(lines=[f"{MARKER} {line}" for line in lines])] if lines else []
+
+
+def signature_of(node: LeanDef) -> LeanDef:
+    """The definition without its value, or without a theorem's statement.
+
+    The quantified variables of a statement become parameters in Python, so
+    they stay, as in ``theorem t (a : Nat) : ∀ (b : Nat), _``.
+    """
+    if not (node.is_theorem or node.is_lemma):
+        return dataclasses.replace(node, value=None)
+    taken = {p.name for p in node.params}
+    lifted: list[LeanParam] = []
+    every: list[LeanParam] = []
+
+    def add(p: LeanParam) -> None:
+        every.append(p)
+        if p.name not in taken:
+            taken.add(p.name)
+            lifted.append(p)
+
+    _lift_foralls(node.return_type, add)
+    statement = _outline(node.return_type)
+    if len(lifted) != len(every) or len(quantified_in(statement)) != len(every):
+        statement = LeanForall(lifted, LeanHole()) if lifted else LeanHole()
+    return dataclasses.replace(node, return_type=statement, value=None)
+
+
+def _outline(statement: LeanExpr | None) -> LeanExpr:
+    """The leading `∀`s, with `_` for the hypotheses between and the rest."""
+    if isinstance(statement, LeanForall):
+        return LeanForall(statement.params, _outline(statement.body))
+    if isinstance(statement, LeanTypeArrow):
+        rest = _outline(statement.to_type)
+        if not isinstance(rest, LeanHole):
+            return LeanTypeArrow(LeanHole(), rest)
+    return LeanHole()
+
+
+def quantified_in(outline: LeanExpr | None) -> list[LeanParam]:
+    if isinstance(outline, LeanForall):
+        return outline.params + quantified_in(outline.body)
+    if isinstance(outline, LeanTypeArrow):
+        return quantified_in(outline.to_type)
+    return []
+
+
+def _record(node: LeanCommand) -> list[str]:
+    """The lines of Lean to keep in a comment above the translation of *node*."""
+    try:
+        if isinstance(node, LeanDef):
+            if isinstance(node.return_type, LeanForall) and not (
+                node.is_theorem or node.is_lemma
+            ):
+                return []
+            return [print_signature(signature_of(node))]
+        if isinstance(node, (LeanStructure, LeanClass)):
+            return print_structure(node)
+        if isinstance(node, LeanInductive):
+            return print_inductive(node)
+        if isinstance(node, LeanInstance):
+            return [print_instance_head(node)]
+        if isinstance(node, LeanAxiom):
+            head = "".join(f" {print_binder(p)}" for p in node.params)
+            return [f"axiom {node.name}{head} : {print_expr(node.type)}"]
+        if isinstance(node, LeanExample):
+            return ["#eval"]
+    except ValueError:
+        pass  # a type lp2 cannot print: the Python annotations have to do
+    return []
+
+
 def _cmd_to_stmts(node: LeanCommand) -> list[PyStmt]:
     """Convert a command to zero or more Python statements.
 
@@ -116,9 +202,12 @@ def _cmd_to_stmts(node: LeanCommand) -> list[PyStmt]:
         result: list[PyStmt] = []
         for c in node.commands:
             result.extend(_cmd_to_stmts(c))
+        if isinstance(node, LeanNamespace):
+            start = _marker([f"namespace {node.name}"])
+            return start + result + _marker([f"end {node.name}"])
         return result
     stmt = _cmd_to_stmt(node)
-    return [stmt] if stmt is not None else []
+    return [*_marker(_record(node)), stmt] if stmt is not None else []
 
 
 def _collect_module_names(cmds: list[LeanCommand], namespace: str = "") -> None:
@@ -165,7 +254,15 @@ def _used_variables(node: LeanDef, variables: list[LeanParam]) -> list[LeanParam
         if p.name in used and all(p.name != c.name for c in chosen):
             chosen.insert(0, p)
             used |= _free_names(p.type)
-    return chosen
+    # `[BEq α]` has no name to look for: it comes along with `α`
+    names = {p.name for p in chosen}
+    every = {p.name for p in variables if not p.is_inst}
+
+    def is_chosen(p: LeanParam) -> bool:
+        needs = _free_names(p.type) & every
+        return p.is_inst and bool(needs) and needs <= names
+
+    return [p for p in variables if is_chosen(p) or any(p is c for c in chosen)]
 
 
 def _add_section_variables(
@@ -332,16 +429,20 @@ _PROP_OPS = frozenset(
 )
 
 
-def _is_proposition(typ: LeanExpr | None) -> bool:
+def is_proposition(typ: LeanExpr | None, predicates: set[str]) -> bool:
     """True for the type of a hypothesis such as ``(h : x < y)``."""
     if isinstance(typ, LeanBinOp):
         return typ.op in _PROP_OPS
     if isinstance(typ, LeanTypeArrow):
-        return _is_proposition(typ.to_type)
+        return is_proposition(typ.to_type, predicates)
     if isinstance(typ, LeanUnaryOp):
         return typ.op == "¬"
     is_quantified = isinstance(typ, (LeanForall, LeanExists))
-    return is_quantified or _head_name(typ) in _CTX.predicates
+    return is_quantified or _head_name(typ) in predicates
+
+
+def _is_proposition(typ: LeanExpr | None) -> bool:
+    return is_proposition(typ, _CTX.predicates)
 
 
 def _arrow_arity(typ: LeanExpr | None) -> int:
@@ -574,18 +675,28 @@ def _estmts_let(n: LeanLet) -> list[PyStmt]:
         params = [(clean_names[i], None, None) for i, p in enumerate(n.params)]
         func_body = _expr_to_stmts(n.value)
         return [
+            *_marker(_record_let(n)),
             PyFunctionDef(
                 name=_sanitize_identifier(n.name),
                 args=params,
                 return_type=None,
                 body=func_body,
-            )
+            ),
         ] + inner
     inner = _expr_to_stmts(n.body)
     val = _expr_to_py(n.value)
     if n.pattern is not None:
         return [PyAssign(target=_pattern_target(n.pattern), value=val)] + inner
-    return [PyAssign(target=PyName(_sanitize_identifier(n.name)), value=val)] + inner
+    assign = PyAssign(target=PyName(_sanitize_identifier(n.name)), value=val)
+    return [*(_marker(_record_let(n)) if n.type else []), assign, *inner]
+
+
+def _record_let(n: LeanLet) -> list[str]:
+    try:
+        head = print_signature(LeanDef(n.name, n.params, n.type, None))
+    except ValueError:
+        return []
+    return [f"let{' rec' if n.is_rec else ''} {head.removeprefix('def ')}"]
 
 
 def _pattern_target(node: LeanExpr) -> PyExpr:

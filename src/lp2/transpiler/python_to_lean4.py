@@ -308,7 +308,7 @@ def py_to_lean(node: PyNode) -> LeanNode:
 def _has_rec_let(expr: LeanExpr) -> bool:
     if isinstance(expr, LeanLet) and expr.is_rec:
         return True
-    for attr, val in vars(expr).items():
+    for val in vars(expr).values():
         if isinstance(val, LeanExpr):
             if _has_rec_let(val):
                 return True
@@ -346,8 +346,6 @@ def _is_recursive(name: str, expr: LeanExpr) -> bool:
         return _is_recursive(name, expr.body)
     if isinstance(expr, LeanProj):
         return _is_recursive(name, expr.expr)
-    from lp2.ast.lean4_ast import LeanTypeSpec
-
     if isinstance(expr, LeanTypeSpec):
         return _is_recursive(name, expr.expr) or _is_recursive(name, expr.type)
     return False
@@ -540,7 +538,7 @@ def _class_to_lean(node: PyClassDef) -> LeanStructure:
     name = _escape_name(node.name)
     fields = []
     for stmt in node.body:
-        if isinstance(stmt, PyAnnAssign) or isinstance(stmt, PyAssign):
+        if isinstance(stmt, (PyAnnAssign, PyAssign)):
             field_name = _get_field_name(stmt.target)
             if field_name:
                 ann = stmt.annotation if isinstance(stmt, PyAnnAssign) else None
@@ -630,21 +628,41 @@ def _call_to_lean_print(node: PyCall) -> LeanExpr:
     return LeanIdent("IO.println")
 
 
+def _sequence_pattern(node: PyMatchSequence) -> LeanPattern:
+    """`[x, *xs]` is `x :: xs`; `(x, y)` stays a tuple."""
+    stars = [isinstance(p, PyStarred) for p in node.patterns]
+    if any(stars[:-1]):
+        raise ValueError("Unknown pattern: `*` before the end of a list")
+    if node.is_tuple and not any(stars):
+        return LeanPatternCtor("Prod.mk", [_py_pat_to_lean(p) for p in node.patterns])
+    patterns = list(node.patterns)
+    result: LeanPattern = LeanPatternCtor("List.nil", [])
+    if any(stars):
+        result = _py_pat_to_lean(patterns.pop().value)
+    for p in reversed(patterns):
+        result = LeanPatternCtor("List.cons", [_py_pat_to_lean(p), result])
+    return result
+
+
 def _py_pat_to_lean(node: PyExpr) -> LeanPattern:
     if isinstance(node, PyName):
         if node.id == "_":
             return LeanPatternWild()
         return LeanPatternIdent(name=_escape_name(node.id))
-    elif isinstance(node, PyConstant):
+    if isinstance(node, PyConstant):
+        if isinstance(node.value, bool):
+            return LeanPatternCtor(name="true" if node.value else "false", patterns=[])
         if isinstance(node.value, int):
             return LeanPatternNum(value=node.value)
-        elif isinstance(node.value, bool):
-            return LeanPatternCtor(name="true" if node.value else "false", patterns=[])
-        elif node.value is None:
+        if isinstance(node.value, str):
+            return LeanPatternLit(value=node.value)
+        if node.value is None:
             return LeanPatternCtor(name="none", patterns=[])
         return LeanPatternIdent(name=repr(node.value))
-    elif isinstance(node, PyMatchOr):
+    if isinstance(node, PyMatchOr):
         return LeanPatternOr(patterns=[_py_pat_to_lean(p) for p in node.patterns])
+    if isinstance(node, PyMatchSequence):
+        return _sequence_pattern(node)
     return LeanPatternWild()
 
 
@@ -667,7 +685,7 @@ def _cmd_aug_assign(node) -> LeanCommand | None:
     return None
 
 
-def _cmd_import(node: PyImport) -> LeanCommand | None:
+def _cmd_import(node: PyImport) -> None:
     for name in node.names:
         mod_name = name.split(".")[0]
         if mod_name not in _imported_modules:
@@ -675,7 +693,6 @@ def _cmd_import(node: PyImport) -> LeanCommand | None:
                 _imported_modules[mod_name] = importlib.import_module(mod_name)
             except ImportError:
                 pass
-    return None
 
 
 def _cmd_expr_stmt(node: PyExprStmt) -> LeanCommand | None:
@@ -758,7 +775,7 @@ def _fold_aug_assign(s: PyAugAssign, result: LeanExpr) -> LeanExpr:
 def _append_continuation(expr: LeanExpr, cont: LeanExpr) -> LeanExpr:
     if isinstance(expr, LeanUnit):
         return cont
-    elif isinstance(expr, LeanLet):
+    if isinstance(expr, LeanLet):
         return LeanLet(
             name=expr.name,
             params=expr.params,
@@ -768,7 +785,7 @@ def _append_continuation(expr: LeanExpr, cont: LeanExpr) -> LeanExpr:
             is_mut=expr.is_mut,
             is_rec=expr.is_rec,
         )
-    elif isinstance(expr, LeanIf):
+    if isinstance(expr, LeanIf):
         return LeanIf(
             cond=expr.cond,
             then_expr=_append_continuation(expr.then_expr, cont),
@@ -776,7 +793,7 @@ def _append_continuation(expr: LeanExpr, cont: LeanExpr) -> LeanExpr:
             if expr.else_expr
             else None,
         )
-    elif isinstance(expr, LeanApp):
+    if isinstance(expr, LeanApp):
         return LeanApp(
             func=_append_continuation(expr.func, cont),
             arg=_append_continuation(expr.arg, cont),
@@ -847,9 +864,9 @@ def _prepend_arg_to_loop(expr: LeanExpr, arg_expr: LeanExpr) -> LeanExpr:
         and expr.func.name == "loop"
     ):
         return LeanApp(func=LeanApp(func=LeanIdent("loop"), arg=arg_expr), arg=expr.arg)
-    elif isinstance(expr, LeanApp):
+    if isinstance(expr, LeanApp):
         return LeanApp(func=_prepend_arg_to_loop(expr.func, arg_expr), arg=expr.arg)
-    elif isinstance(expr, LeanIf):
+    if isinstance(expr, LeanIf):
         return LeanIf(
             cond=expr.cond,
             then_expr=_prepend_arg_to_loop(expr.then_expr, arg_expr),
@@ -857,7 +874,7 @@ def _prepend_arg_to_loop(expr: LeanExpr, arg_expr: LeanExpr) -> LeanExpr:
             if expr.else_expr
             else None,
         )
-    elif isinstance(expr, LeanLet):
+    if isinstance(expr, LeanLet):
         return LeanLet(
             name=expr.name,
             params=expr.params,
@@ -1041,13 +1058,24 @@ def _fold_for(s: PyFor, result: LeanExpr) -> LeanExpr:
         and s.iter.func.id == "range"
     ):
         return _make_for_range_loop(target, s.iter.args, s.body, carried, result)
-    else:
-        return _make_for_list_loop(
-            target, _expr_to_lean(s.iter), s.body, carried, result
-        )
+    return _make_for_list_loop(target, _expr_to_lean(s.iter), s.body, carried, result)
+
+
+def _fold_function(node: PyFunctionDef, rest: LeanExpr) -> LeanExpr:
+    """A function defined inside another one."""
+    inner = _func_to_lean(node)
+    return LeanLet(
+        name=inner.name,
+        params=inner.params,
+        type=inner.return_type if node.return_type else None,
+        value=inner.value,
+        body=rest,
+        is_rec=_is_recursive(inner.name, inner.value) or inner.is_partial,
+    )
 
 
 _STMT_FOLD = {
+    PyFunctionDef: _fold_function,
     PyAnnAssign: _fold_assign_like,
     PyAssign: _fold_assign_like,
     PyAugAssign: _fold_aug_assign,
@@ -1100,13 +1128,35 @@ def _expr_for_stmt(node: PyFor) -> LeanExpr:
     return _fold_for(node, LeanUnit())
 
 
+def _matches_everything(pat: LeanPattern) -> bool:
+    if isinstance(pat, LeanPatternCtor) and pat.name == "Prod.mk":
+        return all(_matches_everything(p) for p in pat.patterns)
+    return isinstance(pat, (LeanPatternWild, LeanPatternIdent))
+
+
 def _expr_match_stmt(node: PyMatch) -> LeanExpr:
     subject = _expr_to_lean(node.subject)
     arms = []
-    for case in node.cases:
+    for i, case in enumerate(node.cases):
         pat = _py_pat_to_lean(case.pattern)
+        if any(arm.pattern == pat for arm in arms):
+            continue  # reached only through the condition of the earlier arm
         rhs = _stmts_to_lean_expr(case.body) if case.body else LeanUnit()
+        if case.guard is not None:
+            # Lean has no guards: if the condition fails, match the other cases
+            later = node.cases[i + 1 :]
+            if not later:
+                raise ValueError("the last case has a condition, so none may match")
+            # unreachable here, but Lean wants every value covered
+            rest = [c for c in node.cases[:i] if c.guard is None] + later
+            rhs = LeanIf(
+                cond=_to_bool(_expr_to_lean(case.guard), case.guard),
+                then_expr=rhs,
+                else_expr=_expr_match_stmt(PyMatch(node.subject, rest)),
+            )
         arms.append(LeanMatchArm(pattern=pat, rhs=rhs))
+        if case.guard is not None and _matches_everything(pat):
+            break
     return LeanMatch(expr=subject, arms=arms)
 
 
@@ -1179,7 +1229,6 @@ def _find_carried_vars(
     assign_targets: set[str] = set()
 
     def _collect_assigns(stmt: PyStmt) -> None:
-        nonlocal assign_targets
         if isinstance(stmt, (PyAssign, PyAugAssign)):
             target = _assign_target_name(stmt.target)
             if target:
@@ -1202,19 +1251,18 @@ def _find_carried_vars(
     carried: set[str] = set()
     seen_assigned: set[str] = set()
 
-    def _scan_refs(expr: PyExpr) -> None:
+    def _scan_refs(expr: PyExpr | None) -> None:
         for r in _collect_name_refs(expr):
             if r in assign_targets and r not in seen_assigned:
                 carried.add(r)
 
     def _visit_refs(stmt: PyStmt) -> None:
-        nonlocal carried, seen_assigned
         if isinstance(stmt, PyAugAssign):
             target = _assign_target_name(stmt.target)
             if target:
                 if context != "for" or target not in seen_assigned:
                     carried.add(target)
-                _scan_refs(stmt.value) if stmt.value else None
+                _scan_refs(stmt.value)
                 seen_assigned.add(target)
         elif isinstance(stmt, (PyAssign, PyAnnAssign)):
             target = _assign_target_name(stmt.target)
@@ -1222,7 +1270,7 @@ def _find_carried_vars(
                 if isinstance(stmt.target, PySubscript):
                     carried.add(target)
                 val = stmt.value if hasattr(stmt, "value") else None
-                _scan_refs(val) if val else None
+                _scan_refs(val)
                 seen_assigned.add(target)
         elif isinstance(stmt, PyIf):
             _scan_refs(stmt.test)
@@ -1410,8 +1458,8 @@ def _replace_carried_assign(
         substituted: dict[str, LeanExpr] = {}
         for name in collected_order:
             val = new_values[name]
-            for prev_name in substituted:
-                val = _substitute_var(val, prev_name, substituted[prev_name])
+            for prev_name, prev_value in substituted.items():
+                val = _substitute_var(val, prev_name, prev_value)
             substituted[name] = val
         sorted_names = sorted(all_carried)
         call: LeanExpr = LeanIdent(loop_name)
@@ -1421,7 +1469,7 @@ def _replace_carried_assign(
             else:
                 call = LeanApp(func=call, arg=LeanIdent(n))
         return call
-    elif isinstance(expr, LeanLet):
+    if isinstance(expr, LeanLet):
         return LeanLet(
             name=expr.name,
             params=expr.params,
@@ -1431,7 +1479,7 @@ def _replace_carried_assign(
             is_mut=expr.is_mut,
             is_rec=expr.is_rec,
         )
-    elif isinstance(expr, LeanIf):
+    if isinstance(expr, LeanIf):
         then_expr = _replace_carried_assign(
             expr.then_expr, carried, loop_name, all_carried
         )
@@ -1447,17 +1495,17 @@ def _replace_carried_assign(
             if else_expr is not None
             else None,
         )
-    elif isinstance(expr, LeanContinue):
+    if isinstance(expr, LeanContinue):
         call: LeanExpr = LeanIdent(loop_name)
         for n in sorted(all_carried):
             call = LeanApp(func=call, arg=LeanIdent(n))
         return call
-    elif isinstance(expr, LeanApp):
+    if isinstance(expr, LeanApp):
         return LeanApp(
             func=_replace_carried_assign(expr.func, carried, loop_name, all_carried),
             arg=_replace_carried_assign(expr.arg, carried, loop_name, all_carried),
         )
-    elif isinstance(expr, LeanBinOp):
+    if isinstance(expr, LeanBinOp):
         return LeanBinOp(
             left=_replace_carried_assign(expr.left, carried, loop_name, all_carried),
             op=expr.op,
@@ -1537,9 +1585,9 @@ def _expr_name(node: PyName) -> LeanExpr:
     name = _escape_name(node.id)
     if name == "None":
         return LeanIdent("none")
-    elif name == "True":
+    if name == "True":
         return LeanBool(True)
-    elif name == "False":
+    if name == "False":
         return LeanBool(False)
     return LeanIdent(name)
 
@@ -1547,13 +1595,13 @@ def _expr_name(node: PyName) -> LeanExpr:
 def _expr_constant(node: PyConstant) -> LeanExpr:
     if node.value is None:
         return LeanIdent("none")
-    elif isinstance(node.value, bool):
+    if isinstance(node.value, bool):
         return LeanBool(node.value)
-    elif isinstance(node.value, int):
+    if isinstance(node.value, int):
         return LeanNum(value=node.value)
-    elif isinstance(node.value, float):
+    if isinstance(node.value, float):
         return LeanFloat(value=node.value)
-    elif isinstance(node.value, str):
+    if isinstance(node.value, str):
         return LeanString(value=node.value)
     return LeanNum(value=int(node.value))
 
@@ -1594,8 +1642,8 @@ def _expr_binop(node: PyBinOp) -> LeanExpr:
 def _expr_unary_op(node: PyUnaryOp) -> LeanExpr:
     operand = _expr_to_lean(node.operand)
     if node.op == "-":
-        return LeanApp(func=LeanIdent("neg"), arg=operand)
-    elif node.op == "not":
+        return LeanUnaryOp(op="-", operand=operand)
+    if node.op == "not":
         return LeanApp(func=LeanIdent("not"), arg=operand)
     return LeanApp(func=LeanIdent(node.op), arg=operand)
 
@@ -1914,27 +1962,27 @@ def _type_name(node: PyName) -> LeanExpr:
     name = node.id
     if name == "None":
         return LeanIdent("Unit")
-    elif name == "int":
+    if name == "int":
         return LeanIdent("Nat") if USE_NAT else LeanIdent("Int")
-    elif name == "float":
+    if name == "float":
         return LeanIdent("Float")
-    elif name == "bool":
+    if name == "bool":
         return LeanIdent("Bool")
-    elif name == "str":
+    if name == "str":
         return LeanIdent("String")
-    elif name == "bytes":
+    if name == "bytes":
         return LeanIdent("ByteArray")
-    elif name == "list":
+    if name == "list":
         return LeanApp(func=LeanIdent("List"), arg=LeanHole())
-    elif name == "dict":
+    if name == "dict":
         return LeanApp(
             func=LeanApp(func=LeanIdent("HashMap"), arg=LeanHole()), arg=LeanHole()
         )
-    elif name == "set":
+    if name == "set":
         return LeanApp(func=LeanIdent("Set"), arg=LeanHole())
-    elif name == "tuple":
+    if name == "tuple":
         return LeanIdent("Prod")
-    elif name == "Any":
+    if name == "Any":
         return LeanSort()
     return LeanIdent(name)
 
@@ -1946,12 +1994,12 @@ def _type_subscript(node: PySubscript) -> LeanExpr:
         base = node.value.id
         if base in ("list", "List"):
             return LeanApp(func=LeanIdent("List"), arg=slice_val)
-        elif base in ("dict", "Dict"):
+        if base in ("dict", "Dict"):
             return LeanApp(
                 func=LeanApp(func=LeanIdent("HashMap"), arg=LeanHole()),
                 arg=slice_val,
             )
-        elif base in ("tuple", "Tuple"):
+        if base in ("tuple", "Tuple"):
             if isinstance(node.slice, PyTuple):
                 elts = [_py_type_to_lean_type(e) for e in node.slice.elts]
                 result = elts[0]
@@ -1963,9 +2011,9 @@ def _type_subscript(node: PySubscript) -> LeanExpr:
             return LeanApp(
                 func=LeanIdent("Prod"), arg=_py_type_to_lean_type(node.slice)
             )
-        elif base in ("optional", "Optional"):
+        if base in ("optional", "Optional"):
             return LeanApp(func=LeanIdent("Option"), arg=slice_val)
-        elif base in ("set", "Set"):
+        if base in ("set", "Set"):
             return LeanApp(func=LeanIdent("Set"), arg=slice_val)
         return LeanApp(func=LeanIdent(base), arg=slice_val)
     return LeanApp(func=value, arg=slice_val)

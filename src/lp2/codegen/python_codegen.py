@@ -253,7 +253,12 @@ def _gen_stmt_TypeAlias(node: PyTypeAlias, indent: int) -> str:
     return f"{i}type {_gen_expr(node.name)} = {_gen_expr(node.value)}"
 
 
+def _gen_stmt_Comment(node: PyComment, indent: int) -> str:
+    return "\n".join(f"{'    ' * indent}# {line}" for line in node.lines)
+
+
 _STMT_GEN = {
+    PyComment: _gen_stmt_Comment,
     PyRaw: lambda node, _: node.text,
     PyFunctionDef: _gen_stmt_FunctionDef,
     PyClassDef: _gen_stmt_ClassDef,
@@ -471,9 +476,7 @@ def _gen_expr_Dict(node: PyDict, indent: int = 0) -> str:
 
 
 def _gen_expr_Lambda(node: PyLambda, indent: int = 0) -> str:
-    args = []
-    for arg_name, annotation in node.args:
-        args.append(arg_name)
+    args = [arg_name for arg_name, _ in node.args]
     result = f"lambda {', '.join(args)}: {_gen_expr(node.body)}"
     return f"({result})"
 

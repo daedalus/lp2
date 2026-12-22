@@ -180,8 +180,30 @@ transpiler silently drops these statements. Use immutable patterns instead:
 
 ### Round-trip is lossy
 
-Transpiling Python → Lean → Python recovers syntactically valid Python code but
-loses some information:
+Lean → Python → Lean gives back the definitions and the statements of the
+theorems. `lean2py` writes the Lean signature above each Python function, and
+`py2lean` reads it for what Python cannot express:
+
+```python
+# lean: def cnt (v : Int) (x0 : List Int) : Nat
+def cnt(v: int, x0: list[int]) -> int:
+```
+
+The body comes from the Python code, so edits to it carry over. If you change the
+parameters, change the comment too; otherwise `py2lean` falls back on the Python
+annotations. Not preserved:
+
+| Lost detail | Round-trip result |
+|---|---|
+| Proofs | `by sorry` |
+| Comments, attributes, `section`, `termination_by` | dropped; `variable`s become parameters |
+| Equations `\| [] => ...` | one `match` on parameters `x0`, `x1`, ... |
+| `==` or `=` in an `if` | `=` |
+| Types of variables bound inside a body or statement | left for Lean to infer |
+| What `lean2py` cannot translate | `py2lean` stops with an error that names it |
+
+Python → Lean → Python recovers syntactically valid Python code but
+loses other information:
 
 | Lost detail | Example | Round-trip result |
 |---|---|---|

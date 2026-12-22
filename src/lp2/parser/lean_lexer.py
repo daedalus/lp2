@@ -222,7 +222,7 @@ class LeanLexer:
         "∧": "AMPAMP",
         "∨": "PIPEPIPE",
         "¬": "BANG",
-        "×": "STAR",
+        "×": "TIMES",
         "≡": "DEQ",
         "↦": "RARROW",
         "∈": "ELEM",
@@ -428,7 +428,7 @@ class LeanLexer:
             self._skip_ws()
             return
 
-        if (ch == "-" or ch == "/") and self._peek(1) == "-":
+        if ch in ("-", "/") and self._peek(1) == "-":
             self._skip_comment()
             return
 

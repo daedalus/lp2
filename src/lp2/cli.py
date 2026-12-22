@@ -6,24 +6,27 @@ from lp2.codegen.python_codegen import generate_python
 from lp2.parser.lean_parser import LeanParser
 from lp2.parser.python_parser import parse_python
 from lp2.transpiler.lean4_to_python import lean_to_py
+from lp2.transpiler.marked_python_to_lean import is_marked, marked_python_to_lean
 from lp2.transpiler.python_to_lean4 import py_to_lean
 
 
 def convert_str(source: str, direction: str) -> str:
     if direction == "py2lean":
         return convert_py_to_lean(source)
-    elif direction == "lean2py":
+    if direction == "lean2py":
         return convert_lean_to_py(source)
     raise ValueError(f"Unknown direction: {direction}")
 
 
 def convert_file(path: str, direction: str) -> str:
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         source = f.read()
     return convert_str(source, direction)
 
 
 def convert_py_to_lean(source: str) -> str:
+    if is_marked(source):
+        return marked_python_to_lean(source)
     py_ast = parse_python(source)
     lean_ast = py_to_lean(py_ast)
     return generate_lean(lean_ast)
@@ -56,7 +59,7 @@ def _handle_py2lean() -> int:
     if len(sys.argv) > 2 and sys.argv[2] == "--stdin":
         source = sys.stdin.read()
     elif len(sys.argv) > 2:
-        with open(sys.argv[2]) as f:
+        with open(sys.argv[2], encoding="utf-8") as f:
             source = f.read()
     else:
         print("Usage: lp2 py2lean <file.py>")
@@ -74,7 +77,7 @@ def _handle_lean2py() -> int:
     if len(sys.argv) > 2 and sys.argv[2] == "--stdin":
         source = sys.stdin.read()
     elif len(sys.argv) > 2:
-        with open(sys.argv[2]) as f:
+        with open(sys.argv[2], encoding="utf-8") as f:
             source = f.read()
     else:
         print("Usage: lp2 lean2py <file.lean>")
@@ -98,8 +101,7 @@ def main() -> int:
     direction = sys.argv[1]
     if direction == "py2lean":
         return _handle_py2lean()
-    elif direction == "lean2py":
+    if direction == "lean2py":
         return _handle_lean2py()
-    else:
-        print(f"Unknown command: {direction}")
-        return 1
+    print(f"Unknown command: {direction}")
+    return 1

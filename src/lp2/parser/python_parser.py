@@ -92,15 +92,6 @@ def _has_no_transpile(decorators: list[py_ast.expr]) -> bool:
     return False
 
 
-def _capture_source(node: py_ast.stmt) -> list[str]:
-    """Extract the raw source lines for a given AST node."""
-    global _RAW_SOURCE
-    lines = _RAW_SOURCE.splitlines()
-    start = node.lineno - 1
-    end = node.end_lineno  # 1‑based inclusive
-    return lines[start:end]
-
-
 def _handle_FunctionDef(node: py_ast.stmt) -> PyStmt:
     n = node  # type: ignore[attr-defined]
     if _has_no_transpile(n.decorator_list):
@@ -346,7 +337,6 @@ def _has_line_no_transpile(node: py_ast.stmt) -> bool:
 
 def _capture_source(node: py_ast.stmt) -> list[str]:
     """Extract the raw source lines for a given AST node."""
-    global _RAW_SOURCE
     lines = _RAW_SOURCE.splitlines()
     start = node.lineno - 1
     end = node.end_lineno  # 1‑based inclusive
@@ -614,16 +604,22 @@ def _convert_comprehension(node: py_ast.comprehension) -> PyComprehension:
 def _convert_pattern(node: py_ast.pattern) -> PyExpr:
     if isinstance(node, py_ast.MatchValue):
         return _convert_expr(node.value)
-    elif isinstance(node, py_ast.MatchSingleton):
+    if isinstance(node, py_ast.MatchSingleton):
         return PyConstant(value=node.value)
-    elif isinstance(node, py_ast.MatchAs):
+    if isinstance(node, py_ast.MatchAs):
         name = PyName(id=node.name) if node.name else PyName(id="_")
         if node.pattern:
             return _convert_pattern(node.pattern)
         return name
-    elif isinstance(node, py_ast.MatchOr):
+    if isinstance(node, py_ast.MatchOr):
         patterns = [_convert_pattern(p) for p in node.patterns]
         return PyMatchOr(patterns=patterns)
+    if isinstance(node, py_ast.MatchSequence):
+        text = py_ast.get_source_segment(_RAW_SOURCE, node) or ""
+        patterns = [_convert_pattern(p) for p in node.patterns]
+        return PyMatchSequence(patterns=patterns, is_tuple=not text.startswith("["))
+    if isinstance(node, py_ast.MatchStar):
+        return PyStarred(value=PyName(id=node.name or "_"))
     raise ValueError(f"Unknown pattern: {type(node).__name__}")
 
 

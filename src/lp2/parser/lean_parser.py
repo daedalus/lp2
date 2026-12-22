@@ -10,6 +10,7 @@ PRECEDENCE = {
     "COLON": 2,
     "PIPEPIPE": 2,
     "AMPAMP": 3,
+    "TIMES": 3,
     "AMP": 3,
     "EQ": 4,
     "DEQ": 4,
@@ -47,6 +48,7 @@ BINARY_OPS = {
     "PLUS": "+",
     "MINUS": "-",
     "STAR": "*",
+    "TIMES": "×",
     "SLASH": "/",
     "PERCENT": "%",
     "EQ": "=",
@@ -115,6 +117,11 @@ class LeanParser:
                 f"Expected {kind}({value}), got {t.kind}({t.value}) at line {t.line}, col {t.col}"
             )
         return self._advance()
+
+    def _maybe_any(self, *kinds: str) -> None:
+        """Consume the next token if it is one of *kinds*."""
+        if self._peek().kind in kinds:
+            self._advance()
 
     def _maybe(self, kind: str, value: str | None = None) -> bool:
         t = self._peek()
@@ -252,7 +259,19 @@ class LeanParser:
             self._stop_col = saved
         if local and isinstance(cmd, LeanInstance):
             cmd.is_local = True
+        modifiers = self.tokens[start : start + self._modifier_count(start)]
+        if isinstance(cmd, LeanDef):
+            cmd.is_private = any(t.kind == "PRIVATE" for t in modifiers)
         return cmd
+
+    def _modifier_count(self, start: int) -> int:
+        """The number of tokens in the attributes and modifiers at *start*."""
+        save = self.pos
+        self.pos = start
+        self._skip_attributes_and_visibility()
+        count = self.pos - start
+        self.pos = save
+        return count
 
     def _at_command_boundary(self, cmd_col: int) -> bool:
         tok = self._peek()
@@ -474,18 +493,25 @@ class LeanParser:
             ctor_fields = []
             while self._peek().kind in ("LPAREN", "LBRACE", "LBRACK"):
                 ctor_fields.extend(self._parse_binders())
-            if self._maybe("COLON"):
-                self._parse_expr()  # constructor type, e.g. `: Nat → T`
-            constructors.append(LeanConstructor(name=ctor_name, fields=ctor_fields))
+            ctor_type = self._parse_expr() if self._maybe("COLON") else None
+            constructors.append(LeanConstructor(ctor_name, ctor_fields, ctor_type))
             self._maybe("PIPE")
-        if self._peek().value == "deriving":
-            self._advance()
-            self._parse_dotted_name()
-            while self._maybe("COMMA"):
-                self._parse_dotted_name()
         return LeanInductive(
-            name=name, params=params, type=typ, constructors=constructors
+            name=name,
+            params=params,
+            type=typ,
+            constructors=constructors,
+            deriving=self._parse_deriving(),
         )
+
+    def _parse_deriving(self) -> list[str]:
+        if self._peek().value != "deriving":
+            return []
+        self._advance()
+        names = [self._parse_dotted_name()]
+        while self._maybe("COMMA"):
+            names.append(self._parse_dotted_name())
+        return names
 
     def _parse_structure_header(self, kw: str):
         self._expect(kw)
@@ -500,7 +526,7 @@ class LeanParser:
                 extends.append(self._parse_expr())
         if self._maybe("COLON"):
             self._parse_expr()  # result sort, e.g. `: Type`
-        self._maybe("WHERE") or self._maybe("COLONEQ")
+        self._maybe_any("WHERE", "COLONEQ")
         # optional constructor name line: `mk ::`
         if self._peek().kind == "ID" and self._peek(1).kind == "DOUBLECOLON":
             self._advance()
@@ -541,20 +567,17 @@ class LeanParser:
                 raise SyntaxError(f"Malformed structure field {names[0]!r}")
             for n in names:
                 fields.append(LeanParam(name=n, type=typ, default=default))
-        if self._peek().value == "deriving":
-            self._advance()
-            self._parse_dotted_name()
-            while self._maybe("COMMA"):
-                self._parse_dotted_name()
         return fields
 
     def _parse_structure(self) -> LeanStructure:
         name, params, extends, fields = self._parse_structure_header("STRUCTURE")
-        return LeanStructure(name=name, params=params, extends=extends, fields=fields)
+        deriving = self._parse_deriving()
+        return LeanStructure(name, params, extends, fields, deriving)
 
     def _parse_class(self) -> LeanClass:
         name, params, extends, fields = self._parse_structure_header("CLASS")
-        return LeanClass(name=name, params=params, extends=extends, fields=fields)
+        deriving = self._parse_deriving()
+        return LeanClass(name, params, extends, fields, deriving)
 
     def _parse_instance(self) -> LeanInstance:
         self._expect("INSTANCE")
@@ -768,7 +791,7 @@ class LeanParser:
     def _handle_binop(self, lhs: LeanExpr, prec: int, op: str) -> LeanExpr:
         # Left-associative by default: RHS must be at least prec + 1
         # Right-assoc operators (→, ::, ^, <|) pass prec directly so A→B→C = A→(B→C)
-        rhs_prec = prec if op in ("→", "::", "^", "<|") else prec + 1
+        rhs_prec = prec if op in ("→", "::", "^", "<|", "×", "∧", "∨") else prec + 1
         rhs = self._parse_expr(rhs_prec)
         if op == "→":
             return LeanTypeArrow(from_type=lhs, to_type=rhs)
@@ -789,9 +812,10 @@ class LeanParser:
             "noncomputable",
             "unsafe",
             "end",
+            "deriving",
         ):
             return False
-        return self._is_command_start()
+        return tok.value == "deriving" or self._is_command_start()
 
     def _parse_expr_until(self, stop_kinds: set[str]) -> LeanExpr:
         if self._peek().kind in stop_kinds:
@@ -815,9 +839,7 @@ class LeanParser:
                 break
             if kind in BINARY_OPS and PRECEDENCE.get(kind, 0) >= 0:
                 op = BINARY_OPS[kind]
-                prec = PRECEDENCE[kind]
                 self._advance()
-                rhs_prec = prec if op in ("→", "::") else prec + 1
                 rhs = self._parse_expr_until(stop_kinds)
                 if op == "→":
                     lhs = LeanTypeArrow(from_type=lhs, to_type=rhs)
@@ -855,7 +877,8 @@ class LeanParser:
             tok = self._peek()
             kind = tok.kind
             if kind in BINARY_OPS and PRECEDENCE.get(kind, 0) >= min_prec:
-                op = tok.value if kind == "PIPEOP" else BINARY_OPS[kind]
+                keeps_symbol = kind == "PIPEOP" or tok.value in ("∧", "∨")
+                op = tok.value if keeps_symbol else BINARY_OPS[kind]
                 prec = PRECEDENCE[kind]
                 self._advance()
                 if op == "|>" and self._peek().kind == "DOT":
@@ -977,7 +1000,7 @@ class LeanParser:
             else:
                 break
         if not self._maybe("COMMA"):
-            self._maybe("DOT") or self._maybe("ARROW") or self._maybe("RARROW")
+            self._maybe_any("DOT", "ARROW", "RARROW")
         return params, bounds
 
     def _pnum(self) -> LeanExpr:
@@ -1262,9 +1285,7 @@ class LeanParser:
             for p in params:
                 if p.type is None:
                     p.type = typ
-        self._expect("ARROW") if self._peek().kind == "ARROW" else self._expect(
-            "RARROW"
-        )
+        self._expect("ARROW" if self._peek().kind == "ARROW" else "RARROW")
         body = self._parse_expr()
         return LeanLambda(params=params, body=body)
 
@@ -1379,7 +1400,7 @@ class LeanParser:
             raise SyntaxError(
                 f"Expected := in let at line {self._peek().line}, col {self._peek().col}"
             )
-        self._maybe("SEMI") or self._maybe("IN")
+        self._maybe_any("SEMI", "IN")
         body = self._parse_expr()
         return LeanLet(
             name=name,
@@ -1399,14 +1420,14 @@ class LeanParser:
             name = self._advance().value
             self._expect("COLON")
         typ = self._parse_expr()
-        self._maybe("COLONEQ") or self._maybe("EQ") or self._maybe("ARROW")
+        self._maybe_any("COLONEQ", "EQ", "ARROW")
         if self._peek().kind == "BY":
             self._advance()
             value = LeanBy(tactic=self._parse_tactic())
         else:
             value = self._parse_expr()
         if self._peek().kind in ("IN", "SEMI"):
-            self._advance() if self._peek().kind == "SEMI" else self._advance()
+            self._advance()
         body = self._parse_expr()
         return LeanHave(name=name, type=typ, value=value, body=body)
 
@@ -1427,7 +1448,7 @@ class LeanParser:
         ):
             if self._peek().kind == "ID" or self._peek().kind in ("EQ", "LT", "GT"):
                 rel = self._parse_expr()
-                self._maybe("COLON") or None
+                self._maybe("COLON")
                 val = self._parse_expr()
                 steps.append(LeanCalcStep(relation=rel, value=val))
             else:
@@ -1461,7 +1482,7 @@ class LeanParser:
                 "LARROW",
             ):
                 pat = self._parse_pattern()
-                arrow = self._advance()
+                self._advance()
                 val = self._parse_expr()
                 stmts.append(LeanDoBind(pattern=pat, value=val))
             elif self._peek().kind == "WILD" and self.tokens[self.pos + 1].kind in (
