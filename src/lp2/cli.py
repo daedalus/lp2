@@ -32,8 +32,8 @@ def convert_py_to_lean(source: str) -> str:
 def convert_lean_to_py(source: str, skipped: list[str] | None = None) -> str:
     """Translate Lean to Python.
 
-    Definitions the parser could not read are left out of the result; pass a
-    list as *skipped* to collect a message for each.
+    Commands the parser could not read are kept in the result as comments;
+    pass a list as *skipped* to collect a message for each.
     """
     parser = LeanParser(source)
     lean_ast = parser.parse_module()

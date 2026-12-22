@@ -37,7 +37,7 @@ PRECEDENCE = {
     "IMG": 7,
     "BACKSLASH": 7,
     "SQCAP": 7,
-    "IN": 4,
+    "ELEM": 4,
 }
 
 
@@ -73,7 +73,7 @@ BINARY_OPS = {
     "IMG": "''",
     "BACKSLASH": "\\",
     "SQCAP": "⊓",
-    "IN": "∈",
+    "ELEM": "∈",
 }
 
 
@@ -82,7 +82,11 @@ class LeanParser:
         self.lexer = LeanLexer(source)
         self.tokens = self.lexer.tokens
         self.pos = 0
-        # Definitions dropped by error recovery, as "line N: reason"
+        # Lean is whitespace-sensitive: a token that starts a line at or left
+        # of this column ends the current expression (see `_at_stop`).
+        self._stop_col = 1
+        # Commands that could not be parsed, as "line N: reason".  Their source
+        # is kept in the tree as `LeanRaw` nodes.
         self.skipped: list[str] = []
 
     def _peek(self, offset: int = 0) -> Token:
@@ -112,6 +116,39 @@ class LeanParser:
             self._advance()
             return True
         return False
+
+    def _starts_line(self, idx: int | None = None) -> bool:
+        idx = self.pos if idx is None else idx
+        if idx >= len(self.tokens) or idx <= 0:
+            return idx == 0
+        return self.tokens[idx - 1].line < self.tokens[idx].line
+
+    def _at_stop(self) -> bool:
+        """True if the next token begins a line at or left of the stop column."""
+        tok = self._peek()
+        return tok.kind != "EOF" and self._starts_line() and tok.col <= self._stop_col
+
+    def _with_stop_col(self, col: int, fn):  # noqa: ANN001
+        saved = self._stop_col
+        self._stop_col = col
+        try:
+            return fn()
+        finally:
+            self._stop_col = saved
+
+    def _adjacent_to_prev(self) -> bool:
+        """True if the next token directly follows the previous one (no space)."""
+        tok = self._peek()
+        if tok.pos <= 0 or self.pos == 0:
+            return False
+        return not self.lexer.source[tok.pos - 1].isspace()
+
+    def _parse_dotted_name(self) -> str:
+        name = self._expect("ID").value
+        while self._peek().kind == "DOT" and self._peek(1).kind == "ID":
+            self._advance()
+            name += "." + self._advance().value
+        return name
 
     def _skip_to(self, kinds: set[str]):
         while self._peek().kind not in kinds and self._peek().kind != "EOF":
@@ -150,7 +187,12 @@ class LeanParser:
                             depth -= 1
                         self._advance()
                 continue
-            if self._peek().kind in ("PUBLIC", "PRIVATE", "PROTECTED"):
+            if self._peek().kind in (
+                "PUBLIC",
+                "PRIVATE",
+                "PROTECTED",
+                "NONCOMPUTABLE",
+            ):
                 self._advance()
                 continue
             if self._peek().value in ("noncomputable", "unsafe"):
@@ -162,67 +204,102 @@ class LeanParser:
         """Parse a single top-level command, or return None if no command is recognized.
 
         Shared by parse_module, _parse_section, and _parse_namespace.
-        Catches SyntaxError to gracefully degrade on unknown syntax.
+        On a syntax error the position is restored, the command is skipped
+        (see `_recover`) and a `LeanRaw` node holding its source is returned,
+        so later commands are still parsed and nothing is dropped silently.
         """
+        start = self.pos
         self._skip_attributes_and_visibility()
+        local = False
+        if self._peek().kind == "LOCAL":
+            local = True
+            self._advance()
         kind = self._peek().kind
         handler = self._MODULE_DISPATCH.get(kind)
-        if handler is not None:
-            line = self._peek().line
-            try:
-                return getattr(self, handler)()
-            except (SyntaxError, IndexError, RuntimeError) as e:
-                self.skipped.append(f"line {line}: {e}")
-                return None
-        if kind in ("HASH_EVAL", "HASH_CHECK"):
+        if kind in ("PARTIAL", "MUTUAL") and self._peek().value in (
+            "partial",
+            "mutual",
+        ):
+            handler = "_parse_def"
+        if handler is None and kind not in ("HASH_EVAL", "HASH_CHECK"):
+            self.pos = start
+            return None
+        cmd_col = self._peek().col
+        saved = self._stop_col
+        self._stop_col = cmd_col
+        try:
+            if handler is not None:
+                cmd = getattr(self, handler)()
+            else:
+                self._advance()
+                cmd = LeanExample(expr=self._parse_expr())
+            if not self._at_command_boundary(cmd_col):
+                raise SyntaxError(
+                    f"Unexpected token {self._peek().kind}({self._peek().value})"
+                    f" at line {self._peek().line}, col {self._peek().col}"
+                )
+        except (SyntaxError, IndexError, RuntimeError) as e:
+            self.pos = start
+            return self._recover(cmd_col, str(e))
+        finally:
+            self._stop_col = saved
+        if local and isinstance(cmd, LeanInstance):
+            cmd.is_local = True
+        return cmd
+
+    def _at_command_boundary(self, cmd_col: int) -> bool:
+        tok = self._peek()
+        if tok.kind == "EOF" or tok.value == "end":
+            return True
+        if self._is_command_start():
+            return True
+        return self._starts_line() and tok.col <= cmd_col
+
+    def _recover(self, cmd_col: int | None = None, reason: str = "") -> LeanRaw:
+        """Skip an unparsable command and return its source as a `LeanRaw`."""
+        if cmd_col is None:
+            cmd_col = self._peek().col
+        start_tok = self._peek()
+        self._advance()
+        while self._peek().kind != "EOF":
+            if self._starts_line() and (
+                self._peek().col <= cmd_col or self._is_command_start()
+            ):
+                break
             self._advance()
-            return LeanExample(expr=self._parse_expr())
-        return None
+        end = self._peek().pos if self._peek().kind != "EOF" else len(self.lexer.source)
+        text = self.lexer.source[start_tok.pos : end].rstrip()
+        if not reason:
+            reason = f"unsupported syntax {start_tok.value!r}"
+        self.skipped.append(f"line {start_tok.line}: {reason}")
+        return LeanRaw(text=text)
+
+    def _parse_import(self) -> list[str]:
+        self._expect("IMPORT")
+        names = [self._parse_dotted_name()]
+        while self._peek().kind == "ID" and not self._starts_line():
+            names.append(self._parse_dotted_name())
+        return names
 
     def parse_module(self) -> LeanModule:
-        imports: list[LeanOpen] = []
+        imports: list[str] = []
         body: list[LeanNode] = []
         # skip optional `module` header
         if self._peek().value == "module":
             self._advance()
         while self._peek().kind != "EOF":
-            kind = self._peek().kind
-            local = False
-            if kind == "LOCAL":
-                local = True
-                self._advance()
-                kind = self._peek().kind
-            cmd = self._parse_cmd()
-            if cmd is not None:
-                if local and isinstance(cmd, LeanInstance):
-                    cmd.is_local = True
-                body.append(cmd)
-            else:
+            if self._peek().kind == "IMPORT":
+                start = self.pos
                 try:
-                    body.append(self._parse_def())
-                except (SyntaxError, IndexError):
-                    self._skip_to(
-                        {
-                            "EOF",
-                            "DEF",
-                            "THEOREM",
-                            "LEMMA",
-                            "INDUCTIVE",
-                            "STRUCTURE",
-                            "CLASS",
-                            "INSTANCE",
-                            "AXIOM",
-                            "EXAMPLE",
-                            "NAMESPACE",
-                            "SECTION",
-                            "OPEN",
-                            "VARIABLE",
-                            "MUTUAL",
-                            "PARTIAL",
-                            "HASH_EVAL",
-                            "HASH_CHECK",
-                        }
-                    )
+                    imports.extend(self._parse_import())
+                except SyntaxError:
+                    self.pos = start
+                    body.append(self._recover())
+                continue
+            cmd = self._parse_cmd()
+            if cmd is None:
+                cmd = self._recover()
+            body.append(cmd)
         return LeanModule(imports=imports, body=body)
 
     def _parse_def(self) -> LeanDef:
@@ -359,19 +436,28 @@ class LeanParser:
             self._maybe("PIPE")
 
         constructors = []
-        while self._peek().kind == "ID":
+        while self._peek().kind in ("ID", "BOOL"):
+            if self._peek().value == "deriving":
+                break
             ctor_name = self._advance().value
             ctor_fields = []
             while self._peek().kind in ("LPAREN", "LBRACE", "LBRACK"):
                 ctor_fields.extend(self._parse_binders())
+            if self._maybe("COLON"):
+                self._parse_expr()  # constructor type, e.g. `: Nat → T`
             constructors.append(LeanConstructor(name=ctor_name, fields=ctor_fields))
             self._maybe("PIPE")
+        if self._peek().value == "deriving":
+            self._advance()
+            self._parse_dotted_name()
+            while self._maybe("COMMA"):
+                self._parse_dotted_name()
         return LeanInductive(
             name=name, params=params, type=typ, constructors=constructors
         )
 
-    def _parse_structure(self) -> LeanStructure:
-        self._expect("STRUCTURE")
+    def _parse_structure_header(self, kw: str):
+        self._expect(kw)
         name = self._expect("ID").value
         params = []
         while self._peek().kind in ("LPAREN", "LBRACE", "LBRACK"):
@@ -379,67 +465,129 @@ class LeanParser:
         extends = []
         if self._maybe("EXTENDS"):
             extends.append(self._parse_expr())
-        self._expect("COLON") if self._peek().kind == "COLON" else None
-        fields = []
-        while self._peek().kind == "ID":
-            field_name = self._advance().value
-            self._expect("COLON")
-            field_type = self._parse_expr()
-            fields.append(LeanParam(name=field_name, type=field_type))
+            while self._maybe("COMMA"):
+                extends.append(self._parse_expr())
+        if self._maybe("COLON"):
+            self._parse_expr()  # result sort, e.g. `: Type`
+        self._maybe("WHERE") or self._maybe("COLONEQ")
+        # optional constructor name line: `mk ::`
+        if self._peek().kind == "ID" and self._peek(1).kind == "DOUBLECOLON":
+            self._advance()
+            self._advance()
+        return name, params, extends, self._parse_struct_fields()
+
+    def _parse_struct_fields(self) -> list[LeanParam]:
+        """Parse `structure`/`class` fields, one per line.
+
+        Each field is `names binders* (: type)? (:= default)?`.  The field's
+        column bounds its type/default so the next field is not swallowed as
+        an application argument.
+        """
+        fields: list[LeanParam] = []
+        outer = self._stop_col
+        while self._peek().kind in ("ID", "LPAREN", "LBRACE", "LBRACK") and not (
+            self._starts_line() and self._peek().col <= outer
+        ):
+            if self._peek().value == "deriving":
+                break
+            col = self._peek().col
+            if self._peek().kind != "ID":
+                # bracketed field group: `(x y : T)`
+                fields.extend(self._parse_binders())
+                continue
+            names = [self._advance().value]
+            while self._peek().kind == "ID" and not self._starts_line():
+                names.append(self._advance().value)
+            while self._peek().kind in ("LPAREN", "LBRACE", "LBRACK"):
+                self._parse_binders()
+            typ = None
+            default = None
+            if self._maybe("COLON"):
+                typ = self._with_stop_col(col, self._parse_expr)
+            if self._maybe("COLONEQ"):
+                default = self._with_stop_col(col, self._parse_expr)
+            if typ is None and default is None:
+                raise SyntaxError(f"Malformed structure field {names[0]!r}")
+            for n in names:
+                fields.append(LeanParam(name=n, type=typ, default=default))
+        if self._peek().value == "deriving":
+            self._advance()
+            self._parse_dotted_name()
+            while self._maybe("COMMA"):
+                self._parse_dotted_name()
+        return fields
+
+    def _parse_structure(self) -> LeanStructure:
+        name, params, extends, fields = self._parse_structure_header("STRUCTURE")
         return LeanStructure(name=name, params=params, extends=extends, fields=fields)
 
     def _parse_class(self) -> LeanClass:
-        self._expect("CLASS")
-        name = self._expect("ID").value
-        params = []
-        while self._peek().kind in ("LPAREN", "LBRACE", "LBRACK"):
-            params.extend(self._parse_binders())
-        extends = []
-        if self._maybe("EXTENDS"):
-            extends.append(self._parse_expr())
-        fields = []
-        while self._peek().kind == "ID":
-            field_name = self._advance().value
-            self._expect("COLON")
-            field_type = self._parse_expr()
-            fields.append(LeanParam(name=field_name, type=field_type))
+        name, params, extends, fields = self._parse_structure_header("CLASS")
         return LeanClass(name=name, params=params, extends=extends, fields=fields)
 
     def _parse_instance(self) -> LeanInstance:
         self._expect("INSTANCE")
-        name = self._advance().value if self._peek().kind == "ID" else "_"
+        if self._peek().kind == "LPAREN" and self._peek(1).value == "priority":
+            self._parse_binders_or_skip()
+        name = self._parse_dotted_name() if self._peek().kind == "ID" else "_"
         params = []
         while self._peek().kind in ("LPAREN", "LBRACE", "LBRACK"):
             params.extend(self._parse_binders())
         self._expect("COLON")
         typ = self._parse_expr()
+        methods = []
+        value = None
         if self._peek().kind in ("COLONEQ", "EQ"):
             self._advance()
-        methods = []
-        if self._peek().kind == "WHERE":
-            self._advance()
-            while self._peek().kind == "ID":
-                name_tok = self._expect("ID")
-                mt_name = name_tok.value
-                mt_params = []
-                while self._peek().kind == "ID":
-                    mt_params.append(
-                        LeanParam(name=self._expect("ID").value, type=None)
-                    )
+            value = self._parse_expr()
+        elif self._maybe("WHERE"):
+            outer = self._stop_col
+            while self._peek().kind == "ID" and not (
+                self._starts_line() and self._peek().col <= outer
+            ):
+                col = self._peek().col
+                mt_name = self._advance().value
+                mt_params: list[LeanParam] = []
+                while self._peek().kind in ("ID", "WILD", "LPAREN", "LBRACE", "LBRACK"):
+                    if self._peek().kind == "ID":
+                        mt_params.append(
+                            LeanParam(name=self._advance().value, type=None)
+                        )
+                    elif self._peek().kind == "WILD":
+                        self._advance()
+                        mt_params.append(LeanParam(name="_", type=None))
+                    else:
+                        mt_params.extend(self._parse_binders())
+                mt_type = None
+                if self._maybe("COLON"):
+                    mt_type = self._with_stop_col(col, self._parse_expr)
                 self._expect("COLONEQ")
-                mt_val = self._parse_expr()
+                mt_val = self._with_stop_col(col, self._parse_expr)
                 methods.append(
                     LeanDef(
-                        name=mt_name, params=mt_params, return_type=None, value=mt_val
+                        name=mt_name,
+                        params=mt_params,
+                        return_type=mt_type,
+                        value=mt_val,
                     )
                 )
         elif self._peek().kind in ("DEF",):
             while self._peek().kind == "DEF":
                 methods.append(self._parse_def())
-        else:
-            # If there was a := or =, consume the value expression
-            pass
-        return LeanInstance(name=name, params=params, type=typ, methods=methods)
+        return LeanInstance(
+            name=name, params=params, type=typ, methods=methods, value=value
+        )
+
+    def _parse_binders_or_skip(self):
+        depth = 0
+        while self._peek().kind != "EOF":
+            k = self._advance().kind
+            if k == "LPAREN":
+                depth += 1
+            elif k == "RPAREN":
+                depth -= 1
+                if depth == 0:
+                    return
 
     def _parse_axiom(self) -> LeanAxiom:
         self._expect("AXIOM")
@@ -459,13 +607,13 @@ class LeanParser:
     def _parse_open(self) -> LeanOpen:
         self._expect("OPEN")
         names = []
-        while self._peek().kind == "ID":
-            names.append(self._advance().value)
+        while self._peek().kind == "ID" and not self._starts_line():
+            names.append(self._parse_dotted_name())
         return LeanOpen(names=names)
 
     def _parse_namespace(self) -> LeanNamespace:
         self._expect("NAMESPACE")
-        name = self._expect("ID").value
+        name = self._parse_dotted_name()
         commands = []
         max_iter = 5000
         iter_count = 0
@@ -474,16 +622,17 @@ class LeanParser:
                 raise RuntimeError("_parse_namespace: max iterations exceeded")
             iter_count += 1
             cmd = self._parse_cmd()
-            if cmd is not None:
-                commands.append(cmd)
-            else:
-                self._advance()
+            commands.append(cmd if cmd is not None else self._recover())
         if self._peek().value == "end":
             self._advance()
+            if self._peek().kind == "ID" and not self._starts_line():
+                self._parse_dotted_name()
         return LeanNamespace(name=name, commands=commands)
 
     def _parse_section(self) -> LeanSection:
         self._expect("SECTION")
+        if self._peek().kind == "ID" and not self._starts_line():
+            self._parse_dotted_name()
         params = []
         while self._peek().kind in ("LPAREN", "LBRACE", "LBRACK"):
             params.extend(self._parse_binders())
@@ -495,12 +644,11 @@ class LeanParser:
                 raise RuntimeError("_parse_section: max iterations exceeded")
             iter_count += 1
             cmd = self._parse_cmd()
-            if cmd is not None:
-                commands.append(cmd)
-            else:
-                self._advance()
+            commands.append(cmd if cmd is not None else self._recover())
         if self._peek().value == "end":
             self._advance()
+            if self._peek().kind == "ID" and not self._starts_line():
+                self._parse_dotted_name()
         return LeanSection(params=params, commands=commands)
 
     def _parse_variable(self) -> LeanVariable:
@@ -530,7 +678,6 @@ class LeanParser:
             "LBRACK",
             "LBRACE",
             "WILD",
-            "IN",
             "UNION",
             "TURNSTILE",
             "TRIANGLE",
@@ -629,9 +776,11 @@ class LeanParser:
             )
 
         while True:
+            if self._at_stop() or self._at_next_command():
+                break
             tok = self._peek()
             kind = tok.kind
-            if kind in stop_kinds or self._at_next_command():
+            if kind in stop_kinds:
                 break
             if kind in BINARY_OPS and PRECEDENCE.get(kind, 0) >= 0:
                 op = BINARY_OPS[kind]
@@ -646,16 +795,14 @@ class LeanParser:
                 else:
                     lhs = LeanBinOp(left=lhs, op=op, right=rhs)
             elif kind == "DOT":
-                self._advance()
-                if self._peek().kind == "NUM":
-                    lhs = LeanProj(expr=lhs, field=self._advance().value)
-                else:
-                    lhs = LeanProj(expr=lhs, field=self._expect("ID").value)
+                lhs = self._parse_proj(lhs)
+            elif kind == "LBRACK" and self._adjacent_to_prev():
+                lhs = self._parse_index(lhs)
             elif kind in self._TOK_IS_ATOM and PRECEDENCE.get("APP", 13) >= 0:
                 arg = self._parse_prefix()
                 if arg is None:
                     break
-                lhs = LeanApp(func=lhs, arg=arg)
+                lhs = LeanApp(func=lhs, arg=self._parse_tight_postfix(arg))
             else:
                 break
 
@@ -670,7 +817,7 @@ class LeanParser:
             )
 
         while True:
-            if self._at_next_command():
+            if self._at_stop() or self._at_next_command():
                 break
             tok = self._peek()
             kind = tok.kind
@@ -680,23 +827,95 @@ class LeanParser:
                 self._advance()
                 lhs = self._handle_binop(lhs, prec, op)
             elif kind == "DOT":
-                self._advance()
-                if self._peek().kind == "NUM":
-                    lhs = LeanProj(expr=lhs, field=self._advance().value)
-                else:
-                    lhs = LeanProj(expr=lhs, field=self._expect("ID").value)
+                lhs = self._parse_proj(lhs)
+            elif kind == "LBRACK" and self._adjacent_to_prev():
+                lhs = self._parse_index(lhs)
             elif kind in self._TOK_IS_ATOM and PRECEDENCE.get("APP", 13) >= min_prec:
                 arg = self._parse_prefix()
                 if arg is None:
                     break
-                lhs = LeanApp(func=lhs, arg=arg)
+                lhs = LeanApp(func=lhs, arg=self._parse_tight_postfix(arg))
             else:
                 break
 
         return lhs
 
+    def _parse_proj(self, lhs: LeanExpr) -> LeanExpr:
+        """Parse `.field`, `.1`, and `.2.1` (lexed as DOT FLOAT) projections."""
+        self._expect("DOT")
+        tok = self._peek()
+        if tok.kind == "NUM":
+            return LeanProj(expr=lhs, field=self._advance().value)
+        if tok.kind == "FLOAT" and tok.value.replace(".", "").isdigit():
+            self._advance()
+            for part in tok.value.split("."):
+                lhs = LeanProj(expr=lhs, field=part)
+            return lhs
+        return LeanProj(expr=lhs, field=self._expect("ID").value)
+
+    def _parse_tight_postfix(self, expr: LeanExpr) -> LeanExpr:
+        """Apply `.f` / `[i]` written without whitespace to an argument atom.
+
+        In `f x.y a[i]`, the projection and the index bind to `x` and `a`,
+        not to the application `f x`.
+        """
+        while self._adjacent_to_prev() and not self._at_stop():
+            kind = self._peek().kind
+            if kind == "DOT" and self._peek(1).kind in ("ID", "NUM", "FLOAT"):
+                expr = self._parse_proj(expr)
+            elif kind == "LBRACK":
+                expr = self._parse_index(expr)
+            else:
+                break
+        return expr
+
+    def _parse_index(self, lhs: LeanExpr) -> LeanExpr:
+        """Parse `a[i]` element access (the `[` directly follows `a`)."""
+        self._expect("LBRACK")
+        index = self._with_stop_col(0, self._parse_expr)
+        self._expect("RBRACK")
+        return LeanIndex(expr=lhs, index=index)
+
     def _pid(self) -> LeanExpr:
+        if self._peek().value in ("Σ", "Σ'"):
+            return self._parse_sigma()
         return LeanIdent(name=self._advance().value)
+
+    def _parse_sigma(self) -> LeanExpr:
+        is_psigma = self._advance().value == "Σ'"
+        params = self._parse_quant_binders()
+        return LeanSigma(params=params, body=self._parse_expr(), is_psigma=is_psigma)
+
+    def _parse_exists(self) -> LeanExpr:
+        self._expect("EXISTS")
+        params = self._parse_quant_binders()
+        return LeanExists(params=params, body=self._parse_expr())
+
+    def _parse_quant_binders(self) -> list[LeanParam]:
+        """Parse binders of ∀/∃/Σ up to and including the separating comma.
+
+        Accepts `x y`, `x y : T`, `(x : T) {y : U}` and `_`.
+        """
+        params: list[LeanParam] = []
+        while True:
+            kind = self._peek().kind
+            if kind in ("LPAREN", "LBRACE", "LBRACK"):
+                params.extend(self._parse_binders())
+            elif kind in ("ID", "WILD"):
+                names = []
+                while self._peek().kind in ("ID", "WILD"):
+                    names.append(self._advance().value)
+                typ = None
+                if self._maybe("COLON"):
+                    typ = self._parse_expr()
+                params.extend(LeanParam(name=n, type=typ) for n in names)
+                if typ is not None:
+                    break
+            else:
+                break
+        if not self._maybe("COMMA"):
+            self._maybe("DOT") or self._maybe("ARROW") or self._maybe("RARROW")
+        return params
 
     def _pnum(self) -> LeanExpr:
         n_val = int(self._advance().value)
@@ -766,11 +985,32 @@ class LeanParser:
             return LeanUnit()
         if self._peek().kind == "ID" and self._peek(1).kind == "COLONEQ":
             return self._parse_struct_inst()
-        expr = self._parse_expr()
+        if self._peek().kind == "ID" and self._peek(1).kind in ("COLON", "DSLASH"):
+            save = self.pos
+            try:
+                return self._parse_subtype()
+            except SyntaxError:
+                self.pos = save
+        expr = self._with_stop_col(0, self._parse_expr)
+        if self._peek().kind == "WITH":
+            self._advance()
+            inst = self._parse_struct_inst()
+            inst.source = expr
+            return inst
         if self._maybe("COMMA"):
             return self._parse_tuple_rest(expr)
         self._expect("RBRACE")
         return expr
+
+    def _parse_subtype(self) -> LeanSubtype:
+        var = self._expect("ID").value
+        typ = None
+        if self._maybe("COLON"):
+            typ = self._with_stop_col(0, self._parse_expr)
+        self._expect("DSLASH")
+        pred = self._with_stop_col(0, self._parse_expr)
+        self._expect("RBRACE")
+        return LeanSubtype(var=var, type=typ, pred=pred)
 
     def _pminus(self) -> LeanExpr:
         self._advance()
@@ -817,6 +1057,7 @@ class LeanParser:
         "FUN": "_parse_lambda",
         "FORALL": "_parse_forall",
         "MATCH": "_parse_match",
+        "EXISTS": "_parse_exists",
         "IF": "_parse_if",
         "LET": "_parse_let",
         "HAVE": "_parse_have",
@@ -839,7 +1080,6 @@ class LeanParser:
         "TRIANGLE": "_skip_expr",
         "LANGLE": "_skip_expr",
         "RANGLE": "_skip_expr",
-        "EXISTS": "_skip_expr",
         "PROD": "_skip_expr",
         "COMPOSE": "_skip_expr",
         "DIVIDES": "_skip_expr",
@@ -890,15 +1130,22 @@ class LeanParser:
         return None
 
     def _parse_struct_inst(self) -> LeanStructInst:
-        name = self._advance().value
-        self._expect("COLONEQ")
+        """Parse `{ f := v, g := w }` (opening brace already consumed).
+
+        An optional trailing `: S` type ascription names the structure.
+        """
+        name = ""
         fields = []
-        while self._peek().kind != "RBRACE":
+        while self._peek().kind not in ("RBRACE", "EOF", "COLON"):
             fname = self._expect("ID").value
             self._expect("COLONEQ")
-            fval = self._parse_expr()
+            fval = self._with_stop_col(0, self._parse_expr)
             fields.append((fname, fval))
             self._maybe("COMMA")
+        if self._maybe("COLON"):
+            ty = self._with_stop_col(0, self._parse_expr)
+            if isinstance(ty, LeanIdent):
+                name = ty.name
         self._expect("RBRACE")
         return LeanStructInst(struct_name=name, fields=fields)
 
@@ -923,6 +1170,11 @@ class LeanParser:
                 params.append(LeanParam(name="_", type=None))
             else:
                 params.extend(self._parse_binders())
+        if self._maybe("COLON"):
+            typ = self._parse_expr()
+            for p in params:
+                if p.type is None:
+                    p.type = typ
         self._expect("ARROW") if self._peek().kind == "ARROW" else self._expect(
             "RARROW"
         )
@@ -931,34 +1183,7 @@ class LeanParser:
 
     def _parse_forall(self) -> LeanForall:
         self._advance()
-        params = []
-        while not (
-            self._peek().kind in ("COMMA", "ARROW", "RARROW", "DOT")
-            or (self._peek().kind == "ID" and self.tokens[self.pos + 1].kind == "COLON")
-        ):
-            if self._peek().kind in ("ID", "LPAREN", "LBRACE", "WILD"):
-                if (
-                    self._peek().kind == "ID"
-                    and self.tokens[self.pos + 1].kind == "COLON"
-                ):
-                    name = self._advance().value
-                    self._expect("COLON")
-                    typ = self._parse_expr()
-                    params.append(LeanParam(name=name, type=typ))
-                elif self._peek().kind == "WILD":
-                    self._advance()
-                    params.append(LeanParam(name="_", type=None))
-                elif self._peek().kind == "ID":
-                    # Bare binder like `∀ n, ...` (n is the binder, type is inferred)
-                    params.append(LeanParam(name=self._advance().value, type=None))
-                else:
-                    params.extend(self._parse_binders())
-            else:
-                break
-        if self._peek().kind == "COMMA":
-            self._advance()
-        elif self._peek().kind in ("DOT", "ARROW", "RARROW"):
-            self._advance()
+        params = self._parse_quant_binders()
         body = self._parse_expr()
         return LeanForall(params=params, body=body)
 
@@ -995,30 +1220,35 @@ class LeanParser:
         return LeanIf(cond=cond, then_expr=then_expr, else_expr=else_expr)
 
     def _parse_let(self) -> LeanLet:
-        self._expect("LET")
+        let_col = self._expect("LET").col
         is_rec = self._maybe("ID", "rec")
         is_mut = self._maybe("MUT") if not is_rec else False
-        if self._peek().kind == "WILD":
-            name = self._advance().value
-        elif is_rec or self._peek().kind == "ID":
-            name = self._expect("ID").value
+        pattern = None
+        if self._peek().kind == "LPAREN":
+            # destructuring: `let ⟨a, _, b⟩ := v` / `let (a, b) := v`
+            pattern = self._plparen()
+            name = "_"
+        elif self._peek().kind == "WILD":
+            self._advance()
+            name = "_"
         else:
             name = self._expect("ID").value
         params = []
-        while self._peek().kind in ("LPAREN", "LBRACE", "LBRACK"):
-            params.extend(self._parse_binders())
+        while self._peek().kind in ("LPAREN", "LBRACE", "LBRACK", "ID"):
+            if self._peek().kind == "ID":
+                params.append(LeanParam(name=self._advance().value, type=None))
+            else:
+                params.extend(self._parse_binders())
         typ = None
         if self._maybe("COLON"):
             typ = self._parse_expr()
-        if self._peek().kind == "COLONEQ":
-            self._advance()
-        elif self._peek().value == "=":
-            self._advance()
-        value = self._parse_expr_until({"IN", "SEMI", "EOF"})
-        if self._peek().kind == "SEMI":
-            self._advance()
-        else:
-            self._expect("IN")
+        if not (self._maybe("COLONEQ") or self._maybe("EQ")):
+            raise SyntaxError(
+                f"Expected := in let at line {self._peek().line}, col {self._peek().col}"
+            )
+        # The value ends at `in`, `;`, or a line starting at/left of `let`.
+        value = self._with_stop_col(max(let_col, self._stop_col), self._parse_expr)
+        self._maybe("SEMI") or self._maybe("IN")
         body = self._parse_expr()
         return LeanLet(
             name=name,
@@ -1028,6 +1258,7 @@ class LeanParser:
             body=body,
             is_mut=is_mut,
             is_rec=is_rec,
+            pattern=pattern,
         )
 
     def _parse_have(self) -> LeanHave:
@@ -1269,12 +1500,14 @@ class LeanParser:
             if iter_count > max_iter:
                 raise RuntimeError("_skip_tactic_body: max iterations exceeded")
             iter_count += 1
-            if depth == 0 and self._is_command_start():
+            if depth == 0 and (self._is_command_start() or self._at_stop()):
                 break
             tok = self._peek()
             if tok.kind in ("LBRACK", "LPAREN", "LBRACE"):
                 depth += 1
             elif tok.kind in ("RBRACK", "RPAREN", "RBRACE"):
+                if depth == 0:
+                    break  # closes a bracket opened before `by`: `⟨x, by simp⟩`
                 depth -= 1
             self._advance()
 

@@ -321,6 +321,30 @@ def _gen_expr_Forall(node: LeanExpr, parent_prec: int = 0) -> str:
     return f"∀ {params}, {_gen_expr(node.body)}"
 
 
+def _gen_quant_binders(params: list[LeanParam]) -> str:
+    return " ".join(
+        f"({p.name} : {_gen_expr(p.type)})" if p.type else p.name for p in params
+    )
+
+
+def _gen_expr_Exists(node: LeanExpr, parent_prec: int = 0) -> str:
+    return f"∃ {_gen_quant_binders(node.params)}, {_gen_expr(node.body)}"
+
+
+def _gen_expr_Sigma(node: LeanExpr, parent_prec: int = 0) -> str:
+    sigma = "Σ'" if node.is_psigma else "Σ"
+    return f"{sigma} {_gen_quant_binders(node.params)}, {_gen_expr(node.body)}"
+
+
+def _gen_expr_Subtype(node: LeanExpr, parent_prec: int = 0) -> str:
+    typ = f" : {_gen_expr(node.type)}" if node.type else ""
+    return f"{{{node.var}{typ} // {_gen_expr(node.pred)}}}"
+
+
+def _gen_expr_Index(node: LeanExpr, parent_prec: int = 0) -> str:
+    return f"{_gen_expr(node.expr, 1000)}[{_gen_expr(node.index)}]"
+
+
 def _gen_expr_Pi(node: LeanExpr, parent_prec: int = 0) -> str:
     binder = _gen_param(node.binder)
     return f"({binder}) → {_gen_expr(node.body)}"
@@ -336,6 +360,10 @@ def _gen_expr_TupleLit(node: LeanExpr, parent_prec: int = 0) -> str:
 
 def _gen_expr_StructInst(node: LeanExpr, parent_prec: int = 0) -> str:
     fields = ", ".join(f"{n} := {_gen_expr(v)}" for n, v in node.fields)
+    if node.source is not None:
+        return f"{{ {_gen_expr(node.source)} with {fields} }}"
+    if not node.struct_name:
+        return f"{{ {fields} }}"
     return (
         f"{{ {node.struct_name} with {fields} }}"
         if node.fields
@@ -366,7 +394,8 @@ def _gen_expr_Let(node: LeanExpr, parent_prec: int = 0) -> str:
     typ = f" : {_gen_expr(node.type)}" if node.type else ""
     val = _gen_expr(node.value)
     rec = " rec" if node.is_rec else ""
-    return f"let{rec} {node.name}{params}{typ} := {val}; {_gen_expr(node.body)}"
+    name = _gen_expr(node.pattern) if node.pattern is not None else node.name
+    return f"let{rec} {name}{params}{typ} := {val}; {_gen_expr(node.body)}"
 
 
 def _gen_expr_Have(node: LeanExpr, parent_prec: int = 0) -> str:
@@ -438,6 +467,10 @@ _EXPR_GEN_LEAN = {
     LeanTypeSpec: _gen_expr_TypeSpec,
     LeanLambda: _gen_expr_Lambda,
     LeanForall: _gen_expr_Forall,
+    LeanExists: _gen_expr_Exists,
+    LeanSigma: _gen_expr_Sigma,
+    LeanSubtype: _gen_expr_Subtype,
+    LeanIndex: _gen_expr_Index,
     LeanPi: _gen_expr_Pi,
     LeanListLit: _gen_expr_ListLit,
     LeanTupleLit: _gen_expr_TupleLit,

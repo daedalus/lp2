@@ -1,0 +1,3 @@
+import rdpc.MatrixMultiplicationExponent.Application.ArrayProducts
+import rdpc.MatrixMultiplicationExponent.Application.CountedProducts
+open rdpc.MatrixMultiplicationExponent
