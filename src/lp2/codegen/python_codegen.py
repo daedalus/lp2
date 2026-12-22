@@ -16,7 +16,8 @@ def _gen_module(node: PyModule) -> str:
 
 def _gen_stmt_FunctionDef(node: PyFunctionDef, indent: int) -> str:
     i = "    " * indent
-    parts = [f"{i}def {node.name}("]
+    decorators = "".join(f"{i}@{_gen_expr(d)}\n" for d in node.decorators)
+    parts = [f"{decorators}{i}def {node.name}("]
     arg_parts = []
     for arg_name, annotation, default in node.args:
         a = arg_name
@@ -41,7 +42,8 @@ def _gen_stmt_FunctionDef(node: PyFunctionDef, indent: int) -> str:
 
 def _gen_stmt_ClassDef(node: PyClassDef, indent: int) -> str:
     i = "    " * indent
-    parts = [f"{i}class {node.name}"]
+    decorators = "".join(f"{i}@{_gen_expr(d)}\n" for d in node.decorators)
+    parts = [f"{decorators}{i}class {node.name}"]
     if node.bases:
         parts.append(f"({', '.join(_gen_expr(b) for b in node.bases)})")
     parts.append(":")
@@ -155,7 +157,7 @@ def _gen_stmt_Import(node: PyImport, indent: int) -> str:
     from_imports: dict[str, list[str]] = {}
     for name in node.names:
         if "." in name:
-            module, _, attr = name.partition(".")
+            module, _, attr = name.rpartition(".")
             from_imports.setdefault(module, []).append(attr)
         else:
             regular.append(name)
@@ -165,6 +167,12 @@ def _gen_stmt_Import(node: PyImport, indent: int) -> str:
     for module, attrs in from_imports.items():
         parts.append(f"{i}from {module} import {', '.join(attrs)}")
     return "\n".join(parts)
+
+
+def _gen_stmt_SkipTranspile(node: PySkipTranspile, indent: int) -> str:
+    i = "    " * indent
+    header = f"{i}# {node.reason}:" if node.reason else f"{i}# untranslated:"
+    return "\n".join([header] + [f"{i}#   {line}" for line in node.source_lines])
 
 
 def _gen_stmt_Raise(node: PyRaise, indent: int) -> str:
@@ -260,6 +268,7 @@ _STMT_GEN = {
     PyBreak: _gen_stmt_Break,
     PyContinue: _gen_stmt_Continue,
     PyImport: _gen_stmt_Import,
+    PySkipTranspile: _gen_stmt_SkipTranspile,
     PyRaise: _gen_stmt_Raise,
     PyTry: _gen_stmt_Try,
     PyWith: _gen_stmt_With,
@@ -342,8 +351,14 @@ def _gen_py_binop_operand(node: PyExpr, parent_op: str, is_right: bool) -> str:
     if isinstance(node, PyBinOp):
         child_prec = _py_binop_prec(node.op)
         parent_prec = _py_binop_prec(parent_op)
-        if child_prec < parent_prec or (is_right and child_prec == parent_prec):
+        # `**` is right-associative, so its *left* operand needs the parens
+        same_side_needs_parens = (not is_right) if parent_op == "**" else is_right
+        if child_prec < parent_prec or (
+            same_side_needs_parens and child_prec == parent_prec
+        ):
             return f"({_gen_expr_BinOp(node)})"
+    elif isinstance(node, (PyIfExp, PyCompare, PyBoolOp)):
+        return f"({_gen_expr(node)})"
     return _gen_expr(node)
 
 

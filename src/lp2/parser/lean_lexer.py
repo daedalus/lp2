@@ -18,6 +18,9 @@ class Token:
 
 KW_MAP = {
     "def": "DEF",
+    "abbrev": "DEF",
+    "import": "IMPORT",
+    "noncomputable": "NONCOMPUTABLE",
     "theorem": "THEOREM",
     "lemma": "LEMMA",
     "inductive": "INDUCTIVE",
@@ -186,6 +189,7 @@ class LeanLexer:
         "::": "DOUBLECOLON",
         ":=": "COLONEQ",
         "++": "PLUSPLUS",
+        "//": "DSLASH",
         "|>": "PIPEOP",
         "<|": "PIPEOP",
         "''": "IMG",
@@ -220,7 +224,7 @@ class LeanLexer:
         "×": "STAR",
         "≡": "DEQ",
         "↦": "RARROW",
-        "∈": "IN",
+        "∈": "ELEM",
         "∪": "UNION",
         "⊢": "TURNSTILE",
         "⋖": "LT",

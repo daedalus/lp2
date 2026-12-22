@@ -101,6 +101,7 @@ class LeanInstance(LeanCommand):
     type: LeanExpr
     methods: list[LeanDef]
     is_local: bool = False
+    value: LeanExpr | None = None
 
 
 @dataclass
@@ -146,6 +147,9 @@ class LeanLet(LeanExpr):
     body: LeanExpr
     is_mut: bool = False
     is_rec: bool = False
+    # Destructuring pattern (`let ⟨a, b⟩ := v` / `let (a, b) := v`); when set,
+    # ``name`` is "_" and the pattern holds the bound names.
+    pattern: LeanExpr | None = None
 
 
 @dataclass
@@ -266,6 +270,7 @@ class LeanTupleLit(LeanExpr):
 class LeanStructInst(LeanExpr):
     struct_name: str
     fields: list[tuple[str, LeanExpr]]
+    source: LeanExpr | None = None  # `{ s with f := v }`
 
 
 @dataclass
@@ -419,3 +424,37 @@ class LeanTypeArrow(LeanExpr):
 @dataclass
 class LeanPlaceholder(LeanExpr):
     pass
+
+
+@dataclass
+class LeanExists(LeanExpr):
+    """Existential quantifier `∃ x : T, body`."""
+
+    params: list[LeanParam]
+    body: LeanExpr
+
+
+@dataclass
+class LeanSigma(LeanExpr):
+    """Dependent pair type `Σ x : T, body` / `Σ' x : T, body`."""
+
+    params: list[LeanParam]
+    body: LeanExpr
+    is_psigma: bool = False
+
+
+@dataclass
+class LeanSubtype(LeanExpr):
+    """Subtype `{x : T // pred}`."""
+
+    var: str
+    type: LeanExpr | None
+    pred: LeanExpr
+
+
+@dataclass
+class LeanIndex(LeanExpr):
+    """Element access `a[i]` (GetElem notation)."""
+
+    expr: LeanExpr
+    index: LeanExpr

@@ -63,6 +63,7 @@ class PyClassDef(PyStmt):
     name: str
     bases: list[PyExpr]
     body: list[PyStmt]
+    decorators: list[PyExpr] = field(default_factory=list)
 
 
 @dataclass
