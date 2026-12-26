@@ -1,5 +1,7 @@
 # LP² (lp2) — Lean ↔ Python, squared
 
+I, Darío Clavijo can only take credit for prompting several LLMs to make this piece of work.
+
 **LP²** = LP² = LP × LP = **L**ean **↔ P**ython, squared for bidirectional. Translates in both directions: Python→Lean and Lean→Python.
 
 [![Python](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/)
